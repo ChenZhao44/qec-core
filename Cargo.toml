@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/qec_gf2", "crates/qec_core_py"]
+members = ["crates/qec_gf2", "crates/qec_graph", "crates/qec_core_py"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -14,8 +14,12 @@ repository = "https://github.com/ChenZhao44/qec-core"
 numpy = "0.30.0"
 pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
 qec-gf2 = { path = "crates/qec_gf2" }
+qec-graph = { path = "crates/qec_graph" }
 
+# rustc < 1.98 strips release binaries with rust-objcopy, which can emit
+# misaligned __LINKEDIT entries that macOS dyld rejects (rust-lang/rust#157750).
 [profile.release]
+strip = false
 opt-level = 3
 lto = "thin"
 codegen-units = 1

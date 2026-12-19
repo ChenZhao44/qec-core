@@ -18,3 +18,4 @@ crate-type = ["cdylib"]
 numpy = { workspace = true }
 pyo3 = { workspace = true }
 qec-gf2 = { workspace = true }
+qec-graph = { workspace = true }

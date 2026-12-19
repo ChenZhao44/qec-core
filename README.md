@@ -10,8 +10,12 @@ Core GF(2) linear algebra and foundational primitives for quantum error correcti
   - `BitMat`: dense row-major bit-packed binary matrix (`rref`, `rank`, `kernel`, `reduce_in_place`, `zero_syndrome`, `solve_square`, `complement_basis`, `logical_basis`, `css_logicals`, `to_sparse`)
   - `SparseBinaryMatrix`: dual CSC/CSR sparse binary matrix (`to_bitmat`, `syndrome`, `mul_bitvec`, `rank`)
   - `ColumnEliminator`: column-at-a-time incremental Gaussian elimination (`Forward` LU and `Full` Gauss-Jordan)
+- **Rust crate `qec-graph`** (depends only on `qec-gf2`, `#![forbid(unsafe_code)]`, MSRV 1.87):
+  - `TannerGraph` trait, bidirectional CSR+CSC `SparseParityCheck`, compact `CyclicParityCheck`
+  - Structural queries: `check_degrees`, `variable_degrees`, `degree_distribution`, `connected_components`, `induced_subgraph`, `count_four_cycles`, and exact bipartite `girth`
 - **Python package `qec_core`**:
   - `qec_core.gf2`: compiled Rust extension (`qec_core._core`, `abi3-py310`, `numpy>=1.24`) with 64-bit little-endian NumPy fallback + `as_binary_csr`.
+  - `qec_core.graph`: `SparseParityCheck` and `CyclicParityCheck` backed by `qec-graph`.
   - `qec_core.symplectic`: binary symplectic inner product, Pauli string conversion, weights, and canonical stabilizer logical bases via symplectic Gram-Schmidt.
   - `qec_core.code`: `CSSCode`, `Sector`, and `StabilizerCode` (including Bierbrauer isometry reduction).
   - `qec_core.io`: `.npz` (CSR/dense), `.mtx` (MatrixMarket), `.cpm` (`CPM_CSS_V1`), `.alist`, `.txt`, `.npy` I/O and canonical SHA-256 fingerprints (`qecdist-css-v1`, `qec-core-stab-v1`).
@@ -21,8 +25,8 @@ Core GF(2) linear algebra and foundational primitives for quantum error correcti
 ```sh
 # Rust tests & lints
 cargo fmt --all --check
-cargo clippy -p qec-gf2 --all-targets -- -D warnings
-cargo test -p qec-gf2 --release
+cargo clippy -p qec-gf2 -p qec-graph --all-targets -- -D warnings
+cargo test -p qec-gf2 -p qec-graph --release
 
 # Python build, tests & lints
 uv sync --no-install-project

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from . import code, gf2, io, symplectic
+from . import code, gf2, graph, io, symplectic
 from .code import CSSCode, Sector, StabilizerCode
+from .graph import CyclicParityCheck, SparseParityCheck
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "CSSCode",
+    "CyclicParityCheck",
     "Sector",
+    "SparseParityCheck",
     "StabilizerCode",
     "code",
     "gf2",
+    "graph",
     "io",
     "symplectic",
     "__version__",

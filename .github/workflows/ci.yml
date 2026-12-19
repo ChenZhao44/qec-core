@@ -24,10 +24,10 @@ jobs:
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all --check
-      - name: Clippy (qec-gf2)
-        run: cargo clippy -p qec-gf2 --all-targets -- -D warnings
-      - name: Unit & integration tests (qec-gf2)
-        run: cargo test -p qec-gf2 --release
+      - name: Clippy (qec-gf2, qec-graph)
+        run: cargo clippy -p qec-gf2 -p qec-graph --all-targets -- -D warnings
+      - name: Unit & integration tests (qec-gf2, qec-graph)
+        run: cargo test -p qec-gf2 -p qec-graph --release
 
   rust-msrv:
     name: Rust MSRV (1.87)
@@ -36,8 +36,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.87
-      - name: Check qec-gf2 compiles on MSRV 1.87
-        run: cargo check -p qec-gf2 --all-targets
+      - name: Check qec-gf2 and qec-graph compile on MSRV 1.87
+        run: cargo check -p qec-gf2 -p qec-graph --all-targets
 
   python:
     name: Python (${{ matrix.os }}, py${{ matrix.python }})
