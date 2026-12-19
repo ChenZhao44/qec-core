@@ -168,7 +168,7 @@ def parity_probability(probabilities: Iterable[float]) -> float:
 
     Uses the symmetric recurrence ``q = p * (1 - q) + (1 - p) * q``, which is
     better conditioned near ``p = 1`` than ``p + (1 - 2 * p) * q`` (mathematically
-    identical; may differ by at most ~1 ULP in float64).
+    identical; may differ slightly in float64 rounding).
     """
     if isinstance(probabilities, (str, bytes, set, frozenset, Mapping)):
         raise TypeError("probabilities must be an ordered iterable of real numbers")
