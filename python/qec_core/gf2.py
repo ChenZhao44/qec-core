@@ -5,13 +5,16 @@ with a 64-bit word-packed NumPy fallback used when ``_core`` is unavailable
 or disabled in tests.
 
 Input convention:
-    Inputs must have boolean or integer dtype (floats, NaN, complex, and
-    object arrays raise ``ValueError``). Integer entries are reduced modulo 2
-    via their least significant bit (``x & 1``).
+    Inputs must have boolean, integer, or exact finite integral float dtype
+    (or an object array of exact Python bool/int/integral-float values).
+    Complex arrays, NaN, inf, out-of-range floats (``|x| > 2**53``), and
+    non-integral values raise ``ValueError``. Integer values are reduced
+    modulo 2 via their least significant bit (``x & 1``).
 """
 
 from __future__ import annotations
 
+import math
 import operator
 from collections.abc import Sequence
 from typing import Any
@@ -40,12 +43,45 @@ __all__ = [
 ]
 
 
+_MAX_EXACT_FLOAT_INT = float(1 << 53)
+
+
 def _to_binary_array(arr: NDArray[Any]) -> NDArray[np.uint8]:
     if np.issubdtype(arr.dtype, np.bool_):
         return np.ascontiguousarray(arr, dtype=np.uint8)
     if np.issubdtype(arr.dtype, np.integer):
         return np.ascontiguousarray((arr & 1).astype(np.uint8, copy=False))
-    raise ValueError(f"Expected boolean or integer binary input, got dtype {arr.dtype}")
+    if np.issubdtype(arr.dtype, np.floating):
+        if arr.size == 0:
+            return np.zeros(arr.shape, dtype=np.uint8)
+        f64 = np.asarray(arr, dtype=np.float64)
+        if not np.all(np.isfinite(f64)):
+            raise ValueError("Binary input contains non-finite (NaN or inf) float values")
+        if np.any(np.abs(f64) > _MAX_EXACT_FLOAT_INT) or not np.all(np.trunc(f64) == f64):
+            raise ValueError("Binary float input must contain exact finite integers within +-2**53")
+        return np.ascontiguousarray((f64.astype(np.int64) & 1).astype(np.uint8, copy=False))
+    if arr.dtype == object:
+        if arr.size == 0:
+            return np.zeros(arr.shape, dtype=np.uint8)
+        out = np.empty(arr.size, dtype=np.uint8)
+        for i, val in enumerate(arr.flat):
+            if isinstance(val, (bool, np.bool_)):
+                out[i] = int(val)
+            elif isinstance(val, (int, np.integer)):
+                out[i] = int(val) & 1
+            elif isinstance(val, (float, np.floating)):
+                fv = float(val)
+                if not math.isfinite(fv) or abs(fv) > _MAX_EXACT_FLOAT_INT or not fv.is_integer():
+                    raise ValueError(f"Non-integral or non-finite value {val!r} in binary input")
+                out[i] = int(fv) & 1
+            else:
+                raise ValueError(
+                    f"Expected boolean, integer, or exact integral float element, got {type(val).__name__}"
+                )
+        return out.reshape(arr.shape)
+    raise ValueError(
+        f"Expected boolean, integer, or exact integral float input, got dtype {arr.dtype}"
+    )
 
 
 def as_binary_dense(mat: Any) -> NDArray[np.uint8]:

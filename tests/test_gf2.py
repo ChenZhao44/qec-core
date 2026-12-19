@@ -110,6 +110,21 @@ def test_sparse_and_non_contiguous_inputs(monkeypatch: pytest.MonkeyPatch, use_r
     assert piv_b == piv_d
     assert np.array_equal(rows_b, rows_d)
 
+    # Exact finite integral float arrays, scipy float sparse matrices, empty float arrays,
+    # nested empty lists, and integer object arrays are accepted (B-R2-1 regression).
+    assert gf2.rank(np.eye(3)) == 3
+    assert gf2.rank(sp.eye(3, format="csr")) == 3
+    assert gf2.rank(np.zeros((0, 4))) == 0
+    assert gf2.rank([[]]) == 0
+    assert gf2.rank([[1.0, 0.0], [0.0, 1.0]]) == 2
+    assert gf2.rank(np.array([[1, 0], [0, 2**70 + 1]], dtype=object)) == 2
+    lx_empty, lz_empty = gf2.css_logicals(np.eye(4, dtype=np.uint8), np.zeros((0, 4)))
+    assert lx_empty.shape == (0, 4) and lz_empty.shape == (0, 4)
+    assert np.array_equal(
+        gf2.reduce(np.array([1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0]), rows_d, piv_d),
+        np.zeros(7, dtype=np.uint8),
+    )
+
 
 @pytest.mark.parametrize("use_rust", [True, False])
 def test_empty_and_edge_shapes(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> None:
@@ -204,12 +219,17 @@ def test_error_validation(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> No
             np.array([[1, 0, 0, 0]], dtype=np.uint8),
         )
 
-    # N2 regression: reject floats, NaN, complex, and object arrays.
+    # N2 / B-R2-1 regression: reject non-integral/non-finite/out-of-range floats, complex, and bad object arrays.
     for bad in [
         np.array([[0.5, 1.0]]),
         np.array([[np.nan, 0.0]]),
+        np.array([[np.inf, 0.0]]),
+        np.array([[1e20, 0.0]]),
         np.array([[1 + 2j, 0j]]),
-        np.array([[2**70, 0]], dtype=object),
+        np.zeros((0, 3), dtype=np.complex128),
+        np.array([["1", "0"]], dtype=object),
+        np.array([[0.5, 0]], dtype=object),
+        np.array([[None, 0]], dtype=object),
     ]:
         with pytest.raises(ValueError):
             gf2.rref(bad)
