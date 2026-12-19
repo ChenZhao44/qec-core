@@ -539,6 +539,9 @@ impl BitMat {
     }
 
     /// Compute `self @ other^T (mod 2)` where `self` is `(m, k)` and `other` is `(n, k)`.
+    ///
+    /// Returns [`Gf2Error::Shape`] on mismatched column counts or [`Gf2Error::Memory`]
+    /// if the packed output exceeds the fallible allocation cap.
     pub fn matmul_transpose(&self, other: &BitMat) -> Result<BitMat, Gf2Error> {
         if self.ncols != other.ncols {
             return Err(Gf2Error::Shape(format!(
@@ -559,6 +562,9 @@ impl BitMat {
     }
 
     /// Compute `self @ other (mod 2)` where `self` is `(m, k)` and `other` is `(k, n)`.
+    ///
+    /// Returns [`Gf2Error::Shape`] on incompatible dimensions or [`Gf2Error::Memory`]
+    /// if the packed output exceeds the fallible allocation cap.
     pub fn matmul(&self, other: &BitMat) -> Result<BitMat, Gf2Error> {
         if self.ncols != other.nrows {
             return Err(Gf2Error::Shape(format!(

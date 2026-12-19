@@ -616,13 +616,14 @@ class DEMProblem:
                 np.zeros(self._num_detectors, dtype=np.uint8),
                 np.zeros(self._num_observables, dtype=np.uint8),
             )
-        nz = np.flatnonzero(e)
-        if nz.size == 0:
+        cnt = int(np.count_nonzero(e))
+        if cnt == 0:
             return (
                 np.zeros(self._num_detectors, dtype=np.uint8),
                 np.zeros(self._num_observables, dtype=np.uint8),
             )
-        if nz.size <= 256:
+        if cnt <= 256 and (cnt <= 32 or cnt * 64 <= self.num_mechanisms):
+            nz = np.flatnonzero(e)
             syn = np.zeros(self._num_detectors, dtype=np.uint8)
             obs = np.zeros(self._num_observables, dtype=np.uint8)
             col_dets = self._col_dets
