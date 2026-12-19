@@ -530,3 +530,261 @@ fn quotient_intertwining_and_cancellation_and_non_normal_rejection() {
         Err(GraphError::Value(_))
     ));
 }
+
+#[test]
+fn adversarial_to_cyclic_edges_right_cosets_holonomy_and_oom_guard() {
+    let d6 = dihedral_group(6);
+    let r = 1usize;
+    let s = 6usize;
+    let sr = 7usize;
+    let rs = d6.mul(r, s);
+
+    // 1. Mixed [L(a) | R(b)] under cosets = Side::Right:
+    // Admissible when w in C_G(<g * g0^{-1} : g in a>).
+    // Take a = {s, rs}: rs * s^{-1} = r in C(r), b = {0, s, sr} (arbitrary!) -> u = r Ok!
+    let (hx_r_ok, hz_r_ok) =
+        GroupAlgebraParityCheck::two_block(Arc::clone(&d6), &[s, rs], &[0, s, sr]).unwrap();
+    let lift_r = hx_r_ok.to_cyclic(r, Side::Right).unwrap();
+    assert_eq!(lift_r.cosets, Side::Right);
+    assert_eq!(lift_r.check.lift(), 6);
+    verify_lift_exact(&hx_r_ok, &lift_r);
+    let lift_hz_r = hz_r_ok
+        .to_cyclic_with_variable_generators(&lift_r.variable_generators, lift_r.cosets)
+        .unwrap();
+    assert_eq!(lift_hz_r.variable_perm, lift_r.variable_perm);
+    verify_lift_exact(&hz_r_ok, &lift_hz_r);
+
+    // Inadmissible under Side::Right: a = {0, s} (diff s not in C(r)), u = r -> Err
+    let (hx_r_bad, _) =
+        GroupAlgebraParityCheck::two_block(Arc::clone(&d6), &[0, s], &[0, r]).unwrap();
+    assert!(matches!(
+        hx_r_bad.to_cyclic(r, Side::Right),
+        Err(GraphError::Value(_))
+    ));
+
+    // 2. Base 4-cycle holonomy conflict:
+    // Every individual edge is a single monomial (locally consistent),
+    // yet going around (row0 -col0- row1 -col1- row0) conjugates u by s:
+    //   (0,0): Left(0)  => v0 = u0
+    //   (0,1): Right(s) => v1 = s*u0*s^{-1} = r^{-1}
+    //   (1,0): Left(0)  => u1 = v0 = u0 = r
+    //   (1,1): Left(0)  => v1 = u1 = r != r^{-1} -> holonomy conflict!
+    let holonomy = GroupAlgebraParityCheck::new(
+        Arc::clone(&d6),
+        2,
+        2,
+        vec![
+            GroupBlock {
+                row: 0,
+                col: 0,
+                side: Side::Left,
+                elems: vec![0],
+            },
+            GroupBlock {
+                row: 0,
+                col: 1,
+                side: Side::Right,
+                elems: vec![s],
+            },
+            GroupBlock {
+                row: 1,
+                col: 0,
+                side: Side::Left,
+                elems: vec![0],
+            },
+            GroupBlock {
+                row: 1,
+                col: 1,
+                side: Side::Left,
+                elems: vec![0],
+            },
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        holonomy.to_cyclic(r, Side::Left),
+        Err(GraphError::Value(_))
+    ));
+    // Central r^3 commutes with s, so holonomy vanishes and lift succeeds:
+    let holo_ok = holonomy.to_cyclic(3, Side::Left).unwrap();
+    verify_lift_exact(&holonomy, &holo_ok);
+
+    // 3. All-zero matrix through to_cyclic, to_cyclic_with_variable_generators, and from_matrix
+    let zero_ga = GroupAlgebraParityCheck::new(Arc::clone(&d6), 2, 3, vec![]).unwrap();
+    let zero_sp = zero_ga.to_sparse().unwrap();
+    let zero_re = GroupAlgebraParityCheck::from_matrix(
+        &zero_sp,
+        Arc::clone(&d6),
+        &vec![vec![Side::Left; 3]; 2],
+    )
+    .unwrap();
+    assert_eq!(zero_re, zero_ga);
+    let zero_lift = zero_ga.to_cyclic(r, Side::Left).unwrap();
+    verify_lift_exact(&zero_ga, &zero_lift);
+    let zero_lift_vg = zero_ga
+        .to_cyclic_with_variable_generators(&[r, r, r], Side::Left)
+        .unwrap();
+    verify_lift_exact(&zero_ga, &zero_lift_vg);
+
+    // 4. Disconnected components + all-zero block row/column + non-conjugate same-order generators:
+    // In D6, r^3 = 3 (central order 2) and s = 6 (non-central order 2) are NOT conjugate.
+    let disconn = GroupAlgebraParityCheck::new(
+        Arc::clone(&d6),
+        3,
+        3,
+        vec![
+            GroupBlock {
+                row: 0,
+                col: 0,
+                side: Side::Left,
+                elems: vec![0, r],
+            },
+            GroupBlock {
+                row: 1,
+                col: 1,
+                side: Side::Right,
+                elems: vec![0, s],
+            },
+            // row 2 and col 2 are all-zero
+        ],
+    )
+    .unwrap();
+    // Non-conjugate same-order generators [3, 6, 3] succeed on disconnected components:
+    let dis_lift = disconn
+        .to_cyclic_with_variable_generators(&[3, s, 3], Side::Left)
+        .unwrap();
+    verify_lift_exact(&disconn, &dis_lift);
+    // Sharing a component with non-conjugate [3, s] fails:
+    let conn = GroupAlgebraParityCheck::new(
+        Arc::clone(&d6),
+        1,
+        2,
+        vec![
+            GroupBlock {
+                row: 0,
+                col: 0,
+                side: Side::Left,
+                elems: vec![0],
+            },
+            GroupBlock {
+                row: 0,
+                col: 1,
+                side: Side::Right,
+                elems: vec![s],
+            },
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        conn.to_cyclic_with_variable_generators(&[3, s], Side::Left),
+        Err(GraphError::Value(_))
+    ));
+
+    // 5. Trivial lift z = 1 (generator = 0)
+    let lift_z1 = hx_r_ok.to_cyclic(0, Side::Left).unwrap();
+    assert_eq!(lift_z1.check.lift(), 1);
+    verify_lift_exact(&hx_r_ok, &lift_z1);
+
+    // 6. Zero-cancelling block [g, g] behaves identically to empty block [] wrt side check
+    let cancel_mixed = GroupAlgebraParityCheck::new(
+        Arc::clone(&d6),
+        1,
+        1,
+        vec![
+            GroupBlock {
+                row: 0,
+                col: 0,
+                side: Side::Left,
+                elems: vec![2, 2],
+            },
+            GroupBlock {
+                row: 0,
+                col: 0,
+                side: Side::Right,
+                elems: vec![1],
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(cancel_mixed.blocks().len(), 1);
+    assert_eq!(cancel_mixed.blocks()[0].side, Side::Right);
+
+    // 7. B1 regression: huge block_rows with cyclic(1) must return Err(Memory), never abort!
+    let c1 = Arc::new(FiniteGroup::cyclic(1).unwrap());
+    let huge = GroupAlgebraParityCheck::new(c1, 1usize << 50, 1, vec![]).unwrap();
+    assert!(matches!(huge.to_sparse(), Err(GraphError::Memory(_))));
+    assert!(matches!(
+        huge.to_cyclic(0, Side::Left),
+        Err(GraphError::Memory(_))
+    ));
+    assert!(matches!(
+        huge.to_cyclic_with_variable_generators(&[0], Side::Left),
+        Err(GraphError::Memory(_))
+    ));
+}
+
+#[test]
+fn deterministic_randomized_universal_lift_property_test() {
+    // Simple deterministic LCG so the property test is reproducible and zero-dep.
+    let mut state: u64 = 0x5EED_CAFE_BABE_1234;
+    let mut next_u64 = || -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+
+    let d4 = dihedral_group(4);
+    let d6 = dihedral_group(6);
+    let mut ok_count = 0usize;
+
+    for g in [&d4, &d6] {
+        let n = g.order();
+        for _ in 0..80 {
+            let br = 1 + (next_u64() as usize % 2);
+            let bc = 1 + (next_u64() as usize % 3);
+            let mut blocks = Vec::new();
+            for i in 0..br {
+                for j in 0..bc {
+                    let w = next_u64() as usize % 3;
+                    if w == 0 {
+                        continue;
+                    }
+                    let side = if (next_u64() & 1) == 0 {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    };
+                    let elems: Vec<usize> = (0..w).map(|_| next_u64() as usize % n).collect();
+                    blocks.push(GroupBlock {
+                        row: i,
+                        col: j,
+                        side,
+                        elems,
+                    });
+                }
+            }
+            let ga = GroupAlgebraParityCheck::new(Arc::clone(g), br, bc, blocks).unwrap();
+            for cosets in [Side::Left, Side::Right] {
+                for u in 0..n {
+                    if let Ok(lift) = ga.to_cyclic(u, cosets) {
+                        ok_count += 1;
+                        verify_lift_exact(&ga, &lift);
+                        let relift = ga
+                            .to_cyclic_with_variable_generators(
+                                &lift.variable_generators,
+                                lift.cosets,
+                            )
+                            .unwrap();
+                        assert_eq!(relift.variable_perm, lift.variable_perm);
+                        verify_lift_exact(&ga, &relift);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        ok_count > 100,
+        "expected plenty of Ok lifts, got {ok_count}"
+    );
+}

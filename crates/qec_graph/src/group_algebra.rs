@@ -47,6 +47,7 @@ pub struct CyclicLift {
     pub variable_perm: Vec<usize>,
     pub check_generators: Vec<usize>,
     pub variable_generators: Vec<usize>,
+    pub cosets: Side,
 }
 
 /// Algebraic description of a `block_rows x block_cols` block parity-check matrix
@@ -96,7 +97,7 @@ impl GroupAlgebraParityCheck {
         }
 
         let mut merged: BTreeMap<(usize, usize), (Side, Vec<usize>)> = BTreeMap::new();
-        for blk in blocks {
+        for mut blk in blocks {
             if blk.row >= block_rows {
                 return Err(GraphError::Index(format!(
                     "block row {} out of range 0..{block_rows}",
@@ -116,12 +117,23 @@ impl GroupAlgebraParityCheck {
                     )));
                 }
             }
-            if blk.elems.is_empty() {
+            // Cancel duplicates within each input block first so a zero-cancelling block
+            // (e.g. `[g, g]`) behaves identically to an empty block `[]`.
+            blk.elems.sort_unstable();
+            let mut reduced = Vec::with_capacity(blk.elems.len());
+            for e in blk.elems {
+                if reduced.last() == Some(&e) {
+                    reduced.pop();
+                } else {
+                    reduced.push(e);
+                }
+            }
+            if reduced.is_empty() {
                 continue;
             }
             match merged.entry((blk.row, blk.col)) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert((blk.side, blk.elems));
+                    slot.insert((blk.side, reduced));
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
                     if slot.get().0 != blk.side {
@@ -130,7 +142,7 @@ impl GroupAlgebraParityCheck {
                             blk.row, blk.col
                         )));
                     }
-                    slot.get_mut().1.extend(blk.elems);
+                    slot.get_mut().1.extend(reduced);
                 }
             }
         }
@@ -384,8 +396,13 @@ impl GroupAlgebraParityCheck {
     /// `t <u_i>`, `Side::Right` for right cosets `<w_i> t`).
     ///
     /// Uses BFS label propagation over the base bipartite graph to find the exact
-    /// conjugate generator on every block row and block column. Returns `Err` if the
-    /// generator is inadmissible for this block structure.
+    /// conjugate generator on every block row and block column. Each connected
+    /// component's first block row is seeded with `generator`; for per-component
+    /// seeding use [`Self::to_cyclic_with_variable_generators`]. Returns `Err` if
+    /// the generator is inadmissible for this block structure.
+    ///
+    /// Memory note: building the dense base matrix for `CyclicParityCheck` takes
+    /// `O((num_checks / z) * (num_variables / z))` space where `z = element_order(generator)`.
     pub fn to_cyclic(&self, generator: usize, cosets: Side) -> Result<CyclicLift, GraphError> {
         let order = self.group.order();
         if generator >= order {
@@ -395,15 +412,15 @@ impl GroupAlgebraParityCheck {
         }
 
         // Build base bipartite adjacency lists: row -> block indices, col -> block indices.
-        let mut row_adj = vec![Vec::<usize>::new(); self.block_rows];
-        let mut col_adj = vec![Vec::<usize>::new(); self.block_cols];
+        let mut row_adj = try_vec_elem(Vec::<usize>::new(), self.block_rows)?;
+        let mut col_adj = try_vec_elem(Vec::<usize>::new(), self.block_cols)?;
         for (bi, blk) in self.blocks.iter().enumerate() {
             row_adj[blk.row].push(bi);
             col_adj[blk.col].push(bi);
         }
 
-        let mut row_gens: Vec<Option<usize>> = vec![None; self.block_rows];
-        let mut col_gens: Vec<Option<usize>> = vec![None; self.block_cols];
+        let mut row_gens: Vec<Option<usize>> = try_vec_elem(None, self.block_rows)?;
+        let mut col_gens: Vec<Option<usize>> = try_vec_elem(None, self.block_cols)?;
         let mut queue: VecDeque<(bool, usize)> = VecDeque::new(); // (is_row, idx)
 
         for start_r in 0..self.block_rows {
@@ -506,7 +523,7 @@ impl GroupAlgebraParityCheck {
             }
         }
 
-        let mut row_gens: Vec<Option<usize>> = vec![None; self.block_rows];
+        let mut row_gens: Vec<Option<usize>> = try_vec_elem(None, self.block_rows)?;
         for blk in &self.blocks {
             let v = variable_generators[blk.col];
             for &e in &blk.elems {
@@ -591,6 +608,7 @@ impl GroupAlgebraParityCheck {
             variable_perm.extend(tbl.ordered_elems.iter().map(|&e| off + e));
         }
 
+        const MAX_CYCLIC_BASE_BYTES: usize = 256 * 1024 * 1024;
         let base_rows = self
             .block_rows
             .checked_mul(q)
@@ -599,6 +617,17 @@ impl GroupAlgebraParityCheck {
             .block_cols
             .checked_mul(q)
             .ok_or_else(|| GraphError::Shape("cyclic lift base cols overflow".to_owned()))?;
+        let base_bytes = base_rows
+            .checked_mul(base_cols)
+            .and_then(|cells| cells.checked_mul(std::mem::size_of::<Vec<i64>>()))
+            .ok_or_else(|| {
+                GraphError::Memory("cyclic lift base matrix size overflow".to_owned())
+            })?;
+        if base_bytes > MAX_CYCLIC_BASE_BYTES {
+            return Err(GraphError::Memory(format!(
+                "cyclic lift base matrix ({base_rows} x {base_cols}) exceeds {MAX_CYCLIC_BASE_BYTES} byte limit"
+            )));
+        }
         let mut base = try_vec_with_capacity(base_rows)?;
         for _ in 0..base_rows {
             base.push(try_vec_elem(Vec::<i64>::new(), base_cols)?);
@@ -631,6 +660,7 @@ impl GroupAlgebraParityCheck {
             variable_perm,
             check_generators,
             variable_generators,
+            cosets,
         })
     }
 }
