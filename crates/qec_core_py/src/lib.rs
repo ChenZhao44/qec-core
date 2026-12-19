@@ -267,9 +267,31 @@ fn instantiate_sparse_cls(
             inner: Arc::new(inner),
         },
     )?;
+    if cls.hasattr("_from_inner")? {
+        return Ok(cls.call_method1("_from_inner", (raw,))?.unbind());
+    }
     let kwargs = PyDict::new(py);
-    kwargs.set_item("_inner", raw)?;
-    Ok(cls.call((), Some(&kwargs))?.unbind())
+    kwargs.set_item("_inner", raw.bind(py))?;
+    let obj = cls.call_method("__new__", (cls,), Some(&kwargs))?;
+    let object_init = py
+        .import("builtins")?
+        .getattr("object")?
+        .getattr("__init__")?;
+    let cls_init = cls.getattr("__init__")?;
+    if !cls_init.is(&object_init) {
+        let borrowed = raw.borrow(py);
+        let inner_ref = borrowed.inner.as_ref();
+        obj.call_method1(
+            "__init__",
+            (
+                inner_ref.num_checks(),
+                inner_ref.num_variables(),
+                slice_to_i64_array(py, inner_ref.check_offsets()),
+                slice_to_i64_array(py, inner_ref.check_vars()),
+            ),
+        )?;
+    }
+    Ok(obj.unbind())
 }
 
 fn bitmat_from_py(a: &PyReadonlyArray2<'_, u8>) -> BitMat {
@@ -435,7 +457,7 @@ fn gf2_css_logicals<'py>(
 
 // ------------------------------------------------------------------ qec-graph
 
-#[pyclass(name = "SparseParityCheck", subclass, eq)]
+#[pyclass(name = "SparseParityCheck", module = "qec_core._core", subclass, eq)]
 #[derive(Clone, PartialEq, Eq)]
 struct PySparseParityCheck {
     inner: Arc<SparseParityCheck>,
@@ -711,7 +733,7 @@ impl PySparseParityCheck {
     }
 }
 
-#[pyclass(name = "CyclicParityCheck", subclass, eq)]
+#[pyclass(name = "CyclicParityCheck", module = "qec_core._core", subclass, eq)]
 #[derive(Clone, PartialEq, Eq)]
 struct PyCyclicParityCheck {
     inner: Arc<CyclicParityCheck>,

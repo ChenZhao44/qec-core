@@ -6,21 +6,42 @@ import pickle
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from qec_core import CSSCode, CyclicParityCheck, SparseParityCheck
+from qec_core import CSSCode, CyclicParityCheck, SparseParityCheck, _core
 
 
 class _SubSparse(SparseParityCheck):
     meta: dict[str, list[int]]
 
     def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
         self.tag = "init-ran"
+
+
+class _TypedSparse(SparseParityCheck):
+    def __init__(
+        self,
+        num_checks: int,
+        num_variables: int,
+        indptr: object,
+        indices: object,
+        data_bits: object = None,
+    ) -> None:
+        super().__init__(num_checks, num_variables, indptr, indices, data_bits)
+        self.tag = "typed-init"
 
 
 class _SubCyclic(CyclicParityCheck):
     meta: dict[str, list[int]]
 
     def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
         self.tag = "cyclic-init-ran"
+
+
+class _TypedCyclic(CyclicParityCheck):
+    def __init__(self, blocks: object, lift: int) -> None:
+        super().__init__(blocks, lift)
+        self.tag = "typed-cyclic"
 
 
 def _steane_h() -> np.ndarray:
@@ -169,6 +190,30 @@ def test_subclass_preservation_equality_pickle_and_deepcopy() -> None:
         assert type(obj) is _SubSparse
         assert obj.tag == "init-ran"
     assert s1 == s2 == s3 == s4
+
+    # Subclass with explicit public constructor signature works across all factories.
+    t1 = _TypedSparse.from_matrix(h)
+    t2 = _TypedSparse.from_csr(3, 7, csr.indptr, csr.indices)
+    t3 = _TypedSparse.from_csc(3, 7, csc.indptr, csc.indices)
+    t4 = _TypedSparse.from_check_to_vars(7, [[0, 3, 4, 6], [1, 3, 5, 6], [2, 4, 5, 6]])
+    tsub = t1.induced_subgraph([0, 1], [0, 3, 4])
+    for obj in (t1, t2, t3, t4, tsub):
+        assert type(obj) is _TypedSparse
+        assert obj.tag == "typed-init"
+    assert pickle.loads(pickle.dumps(t1)).tag == "typed-init"
+
+    tc = _TypedCyclic.from_matrix(CyclicParityCheck([[[0, 1]]], 5).to_scipy(), lift=5)
+    assert type(tc) is _TypedCyclic
+    assert tc.tag == "typed-cyclic"
+    assert pickle.loads(pickle.dumps(tc)).tag == "typed-cyclic"
+
+    # Raw _core classes report qec_core._core module and pickle cleanly.
+    assert _core.SparseParityCheck.__module__ == "qec_core._core"
+    assert _core.CyclicParityCheck.__module__ == "qec_core._core"
+    raw_sp = _core.SparseParityCheck(3, 7, csr.indptr, csr.indices)
+    assert pickle.loads(pickle.dumps(raw_sp)) == raw_sp
+    raw_cyc = _core.CyclicParityCheck([[[0, 1]]], 5)
+    assert pickle.loads(pickle.dumps(raw_cyc)) == raw_cyc
 
     # Pickle and deepcopy preserve type, value, and instance __dict__.
     s1.meta = {"nested": [1, 2]}

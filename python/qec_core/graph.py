@@ -42,10 +42,6 @@ def _validate_lift(lift: Any) -> int:
     return val
 
 
-def _wrap_sparse(cls: type[_S], raw: _core.SparseParityCheck) -> _S:
-    return cls(_inner=raw)
-
-
 class SparseParityCheck(_core.SparseParityCheck):
     """Bidirectional CSR+CSC binary parity-check Tanner graph."""
 
@@ -63,6 +59,24 @@ class SparseParityCheck(_core.SparseParityCheck):
             return cast(_S, super().__new__(cls, _inner=_inner))
         db = None if data_bits is None else _to_binary_1d(data_bits)
         return cast(_S, super().__new__(cls, num_checks, num_variables, indptr, indices, db))
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # Cooperative no-op so subclasses can call ``super().__init__(*args, **kwargs)``.
+        pass
+
+    @classmethod
+    def _from_inner(cls: type[_S], raw: _core.SparseParityCheck) -> _S:
+        """Construct ``cls`` from an already-built Rust graph without rebuilding it.
+
+        When ``cls`` overrides ``__init__``, it is invoked with the public CSR
+        arguments ``(num_checks, num_variables, check_offsets, check_vars)`` so
+        subclass initializers never receive internal keyword arguments.
+        Subclasses with incompatible ``__init__`` signatures may override this hook.
+        """
+        obj = cast(_S, cls.__new__(cls, _inner=raw))
+        if cls.__init__ is not SparseParityCheck.__init__:
+            obj.__init__(raw.num_checks, raw.num_variables, raw.check_offsets, raw.check_vars)
+        return obj
 
     @classmethod
     def from_matrix(cls: type[_S], h: Any) -> _S:
@@ -145,6 +159,10 @@ class CyclicParityCheck(_core.CyclicParityCheck):
     repeated shifts cancel mod 2.
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # Cooperative no-op so subclasses can call ``super().__init__(*args, **kwargs)``.
+        pass
+
     @classmethod
     def from_matrix(cls: type[_C], h: Any, *, lift: SupportsIndex) -> _C:
         """Import a dense or sparse binary matrix, verifying block-circulant structure."""
@@ -188,11 +206,11 @@ class CyclicParityCheck(_core.CyclicParityCheck):
 
     def to_sparse(self) -> SparseParityCheck:
         """Materialize an explicit :class:`SparseParityCheck`."""
-        return _wrap_sparse(SparseParityCheck, super().to_sparse())
+        return SparseParityCheck._from_inner(super().to_sparse())
 
     def induced_subgraph(self, checks: Any, variables: Any) -> SparseParityCheck:
         """Return the induced bipartite subgraph as a :class:`SparseParityCheck`."""
-        return _wrap_sparse(SparseParityCheck, super().induced_subgraph(checks, variables))
+        return SparseParityCheck._from_inner(super().induced_subgraph(checks, variables))
 
     def to_scipy(self) -> sp.csr_matrix:
         """Expand to a canonical binary ``scipy.sparse.csr_matrix`` (``uint8``)."""
