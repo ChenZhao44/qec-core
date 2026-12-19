@@ -475,7 +475,7 @@ def css_logicals_csr(hx: Any, hz: Any) -> tuple[sp.csr_matrix, sp.csr_matrix]:
     Returns the exact same dual-complement RREF basis as :func:`css_logicals`, while
     avoiding ``uint8`` dense ``(m, n)`` and ``(k, n)`` intermediate allocations when
     the compiled Rust backend is active (the Rust backend operates on bit-packed
-    ``BitMat`` buffers capped at 4 GiB per matrix and 8 GiB estimated dense total,
+    ``BitMat`` buffers capped at 4 GiB per matrix and 8 GiB combined dense peak,
     raising ``MemoryError`` above those bounds).
     """
     hx_csr = as_binary_csr(hx)

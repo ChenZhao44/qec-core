@@ -66,35 +66,42 @@ fn validate_csr_indptr(nrows: usize, indptr: &[usize], indices_len: usize) -> Re
 /// accepting multi-TiB allocations and triggering SIGKILL during zero-fill.
 const MAX_TRY_ZEROS_BYTES: u64 = 4u64 << 30;
 
-/// Maximum combined dense byte budget checked up front by
-/// [`BitMat::css_logicals`] and [`BitMat::css_logicals_from_csr`] (8 GiB).
+/// Maximum combined dense peak byte budget enforced by
+/// [`BitMat::css_logicals`] and [`BitMat::css_logicals_from_csr`] (8 GiB),
+/// checked up front and re-checked once `n_fz` and the actual `k` are known.
 const MAX_CSS_LOGICALS_BYTES: u64 = 8u64 << 30;
 
-fn check_css_logicals_budget(nrows_x: usize, nrows_z: usize, ncols: usize) -> Result<(), Gf2Error> {
-    let words = bits::words_for(ncols) as u64;
+fn check_css_logicals_budget(
+    nrows_x: usize,
+    nrows_z: usize,
+    ncols: usize,
+    hx_fz_cols: usize,
+    k_est: usize,
+) -> Result<(), Gf2Error> {
     let word_bytes = std::mem::size_of::<Word>() as u64;
-    let row_bytes = words
-        .checked_mul(word_bytes)
-        .ok_or_else(|| Gf2Error::Memory(format!("row width {ncols} exceeds addressable memory")))?;
-
-    let checked_mat_bytes = |rows: usize, label: &str| -> Result<u64, Gf2Error> {
+    let checked_mat_bytes = |rows: usize, cols: usize, label: &str| -> Result<u64, Gf2Error> {
+        let row_bytes = (bits::words_for(cols) as u64)
+            .checked_mul(word_bytes)
+            .ok_or_else(|| {
+                Gf2Error::Memory(format!("row width {cols} exceeds addressable memory"))
+            })?;
         let bytes = (rows as u64).checked_mul(row_bytes).ok_or_else(|| {
             Gf2Error::Memory(format!(
-                "{label} dimensions ({rows} x {ncols}) exceed addressable memory"
+                "{label} dimensions ({rows} x {cols}) exceed addressable memory"
             ))
         })?;
         if bytes > MAX_TRY_ZEROS_BYTES {
             return Err(Gf2Error::Memory(format!(
-                "{label} ({rows} x {ncols}, {bytes} bytes) exceeds {MAX_TRY_ZEROS_BYTES}-byte limit"
+                "{label} ({rows} x {cols}, {bytes} bytes) exceeds {MAX_TRY_ZEROS_BYTES}-byte limit"
             )));
         }
         Ok(bytes)
     };
 
-    let hx_bytes = checked_mat_bytes(nrows_x, "css_logicals Hx")?;
-    let hz_bytes = checked_mat_bytes(nrows_z, "css_logicals Hz")?;
-    let k_lower = ncols.saturating_sub(nrows_x).saturating_sub(nrows_z);
-    let out_one_bytes = checked_mat_bytes(k_lower, "css_logicals output")?;
+    let hx_bytes = checked_mat_bytes(nrows_x, ncols, "css_logicals Hx")?;
+    let hz_bytes = checked_mat_bytes(nrows_z, ncols, "css_logicals Hz")?;
+    let hx_fz_bytes = checked_mat_bytes(nrows_x, hx_fz_cols, "css_logicals Hx_FZ")?;
+    let out_one_bytes = checked_mat_bytes(k_est, ncols, "css_logicals output")?;
     let out_both_bytes = out_one_bytes
         .checked_mul(2)
         .ok_or_else(|| Gf2Error::Memory("css_logicals output exceeds memory budget".to_string()))?;
@@ -103,16 +110,17 @@ fn check_css_logicals_budget(nrows_x: usize, nrows_z: usize, ncols: usize) -> Re
         Gf2Error::Memory("css_logicals scratch exceeds memory budget".to_string())
     })?;
 
-    // Cover Hx, Hz, working RREF copy Rz, lower-bound (Lx, Lz), and index scratch.
+    // Cover Hx, Hz, working RREF copy Rz, restricted Hx_FZ, (Lx, Lz), and index scratch.
     let total_bytes = hx_bytes
         .checked_add(hz_bytes)
         .and_then(|b| b.checked_add(hz_bytes))
+        .and_then(|b| b.checked_add(hx_fz_bytes))
         .and_then(|b| b.checked_add(out_both_bytes))
         .and_then(|b| b.checked_add(scratch_bytes))
         .ok_or_else(|| Gf2Error::Memory("css_logicals total memory exceeds budget".to_string()))?;
     if total_bytes > MAX_CSS_LOGICALS_BYTES {
         return Err(Gf2Error::Memory(format!(
-            "css_logicals estimated dense footprint ({total_bytes} bytes) exceeds {MAX_CSS_LOGICALS_BYTES}-byte limit"
+            "css_logicals dense peak footprint ({total_bytes} bytes) exceeds {MAX_CSS_LOGICALS_BYTES}-byte limit"
         )));
     }
     Ok(())
@@ -862,7 +870,8 @@ impl BitMat {
         if n == 0 {
             return Ok((BitMat::zeros(0, 0), BitMat::zeros(0, 0)));
         }
-        check_css_logicals_budget(hx.nrows, hz.nrows, n)?;
+        let k_lower = n.saturating_sub(hx.nrows).saturating_sub(hz.nrows);
+        check_css_logicals_budget(hx.nrows, hz.nrows, n, 0, k_lower)?;
 
         // 1. RREF(Hz) -> pivot columns P_Z and free columns F_Z = [0, n) \ P_Z.
         let mut rz = BitMat::try_zeros(hz.nrows, n)?;
@@ -887,6 +896,8 @@ impl BitMat {
 
         // 2. Restrict Hx to F_Z (injective on rowspace(Hx) since rowspace(Hx) <= ker(Hz))
         //    and compute RREF in place -> pivots Q_X (relative to F_Z) and L = F_Z \ Q_X.
+        let k_lower_fz = n_fz.saturating_sub(hx.nrows);
+        check_css_logicals_budget(hx.nrows, hz.nrows, n, n_fz, k_lower_fz)?;
         let mut hx_fz = BitMat::try_zeros(hx.nrows, n_fz)?;
         for r in 0..hx.nrows {
             for c in bits::iter_ones(hx.row(r)) {
@@ -922,6 +933,7 @@ impl BitMat {
         // 3. Read off canonical dual logical pairs directly:
         //    - Lx[j] has 1 at L[j], Rz[:, L[j]] on P_Z, and 0 elsewhere in F_Z.
         //    - Lz[j] has 1 at L[j], Rx[:, L_rel[j]] on Q_X, and 0 on P_Z.
+        check_css_logicals_budget(hx.nrows, hz.nrows, n, n_fz, k)?;
         let mut lx = BitMat::try_zeros(k, n)?;
         let mut lz = BitMat::try_zeros(k, n)?;
         for (j, &col) in l_cols.iter().enumerate() {
@@ -961,7 +973,8 @@ impl BitMat {
     ) -> Result<(BitMat, BitMat), Gf2Error> {
         validate_csr_indptr(nrows_x, indptr_x, indices_x.len())?;
         validate_csr_indptr(nrows_z, indptr_z, indices_z.len())?;
-        check_css_logicals_budget(nrows_x, nrows_z, ncols)?;
+        let k_lower = ncols.saturating_sub(nrows_x).saturating_sub(nrows_z);
+        check_css_logicals_budget(nrows_x, nrows_z, ncols, 0, k_lower)?;
         let hxm = BitMat::try_from_csr(nrows_x, ncols, indptr_x, indices_x)?;
         let hzm = BitMat::try_from_csr(nrows_z, ncols, indptr_z, indices_z)?;
         BitMat::css_logicals(&hxm, &hzm)
@@ -1022,4 +1035,29 @@ pub fn pack(buf: &[u8], ncols: usize) -> Vec<Word> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn css_logicals_budget_enforces_peak_with_hx_fz_and_actual_k() {
+        // Rank-deficient case: Hx=180k x 180k (3.77 GiB), Hz=90k x 180k (1.89 GiB).
+        // Up-front lower bound (hx + 2*hz = 7.55 GiB) passes, but stage 2 adding hx_fz
+        // (n_fz = 180k -> +3.77 GiB = 11.32 GiB) is rejected before allocation.
+        assert!(check_css_logicals_budget(180_000, 90_000, 180_000, 0, 0).is_ok());
+        assert!(matches!(
+            check_css_logicals_budget(180_000, 90_000, 180_000, 180_000, 0),
+            Err(Gf2Error::Memory(_))
+        ));
+
+        // Stage 2 passes (hx + 2*hz + hx_fz ~ 5.96 GiB), but stage 3 with actual
+        // k = 160k (+5.96 GiB for Lx/Lz) is rejected before allocating Lx/Lz.
+        assert!(check_css_logicals_budget(100_000, 60_000, 160_000, 160_000, 0).is_ok());
+        assert!(matches!(
+            check_css_logicals_budget(100_000, 60_000, 160_000, 160_000, 160_000),
+            Err(Gf2Error::Memory(_))
+        ));
+    }
 }

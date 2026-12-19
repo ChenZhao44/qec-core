@@ -417,14 +417,16 @@ fn bitmat_csr_round_trip_and_errors() {
     ));
     // TiB-scale inputs inside macOS overcommit band (e.g. 1 x 2^45 or 2^21 x 2^22).
     #[cfg(target_pointer_width = "64")]
-    assert!(matches!(
-        BitMat::try_zeros(1, 1usize << 45),
-        Err(Gf2Error::Memory(_))
-    ));
-    assert!(matches!(
-        BitMat::try_zeros(1 << 21, 1 << 22),
-        Err(Gf2Error::Memory(_))
-    ));
+    {
+        assert!(matches!(
+            BitMat::try_zeros(1, 1usize << 45),
+            Err(Gf2Error::Memory(_))
+        ));
+        assert!(matches!(
+            BitMat::try_zeros(1 << 21, 1 << 22),
+            Err(Gf2Error::Memory(_))
+        ));
+    }
     let zero_indptr = vec![0usize; (1 << 21) + 1];
     assert!(matches!(
         BitMat::css_logicals_from_csr(
