@@ -234,3 +234,19 @@ fn reset_reuses_the_eliminator() {
     }
     assert_eq!(pivots, expected);
 }
+
+#[test]
+#[should_panic(expected = "not dependent")]
+fn last_coefficients_after_pivot_panics() {
+    let mut elim = ColumnEliminator::new(3, Reduction::Full);
+    assert_eq!(elim.push_column(&[0]), Pushed::Pivot(0));
+    let mut coeff = BitVec::zeros(0);
+    elim.last_coefficients(&mut coeff);
+}
+
+#[test]
+#[should_panic(expected = "out of range")]
+fn push_column_out_of_range_panics() {
+    let mut elim = ColumnEliminator::new(3, Reduction::Forward);
+    elim.push_column(&[3]);
+}

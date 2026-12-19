@@ -33,19 +33,19 @@ fn bitmat_from_py(a: &PyReadonlyArray2<'_, u8>) -> BitMat {
 }
 
 fn bitmat_to_py<'py>(py: Python<'py>, m: &BitMat) -> PyArray2U8<'py> {
-    Array2::from_shape_vec((m.nrows, m.ncols), m.to_dense())
+    Array2::from_shape_vec((m.nrows(), m.ncols()), m.to_dense())
         .expect("BitMat shape matches dense buffer")
         .into_pyarray(py)
 }
 
 fn check_rref_args(rref: &BitMat, pivots: &[usize], vecs: &BitMat) -> PyResult<()> {
-    if pivots.len() > rref.nrows {
+    if pivots.len() > rref.nrows() {
         return Err(PyValueError::new_err("more pivots than RREF rows"));
     }
-    if rref.ncols != vecs.ncols {
+    if rref.ncols() != vecs.ncols() {
         return Err(PyValueError::new_err("column count mismatch"));
     }
-    if pivots.iter().any(|&p| p >= vecs.ncols) {
+    if pivots.iter().any(|&p| p >= vecs.ncols()) {
         return Err(PyValueError::new_err("pivot column out of range"));
     }
     Ok(())
@@ -90,7 +90,7 @@ fn gf2_in_rowspace(
     let v = bitmat_from_py(&vecs);
     check_rref_args(&r, &pivots, &v)?;
     Ok(py.detach(|| {
-        (0..v.nrows)
+        (0..v.nrows())
             .map(|i| {
                 let mut row = v.row(i).to_vec();
                 reduce_in_place(&mut row, &r, &pivots)
@@ -111,7 +111,7 @@ fn gf2_reduce<'py>(
     let mut v = bitmat_from_py(&vecs);
     check_rref_args(&r, &pivots, &v)?;
     py.detach(|| {
-        for i in 0..v.nrows {
+        for i in 0..v.nrows() {
             reduce_in_place(v.row_mut(i), &r, &pivots);
         }
     });

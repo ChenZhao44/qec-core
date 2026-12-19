@@ -3,27 +3,41 @@
 //! Provides reduced row echelon form, rank, right kernel, coset reduction,
 //! batch syndrome checks, square linear solves, logical quotient bases, and
 //! canonical dual CSS logical operator bases. All operations are exact over GF(2).
+//!
+//! Trailing padding bits past `ncols` in each row's last word are always zero.
 
 use crate::bits::{self, Word, WORD_BITS};
-use crate::Gf2Error;
+use crate::{Gf2Error, SparseBinaryMatrix};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitMat {
-    pub nrows: usize,
-    pub ncols: usize,
+    nrows: usize,
+    ncols: usize,
     /// Number of `u64` words per row.
-    pub words: usize,
-    pub data: Vec<Word>,
+    words: usize,
+    data: Vec<Word>,
 }
 
+/// Mask covering the unused trailing bits (`>= ncols % 64`) of the final word
+/// in a row of length `ncols`. Zero when `ncols` is a multiple of 64.
 #[inline]
-pub const fn words_for(ncols: usize) -> usize {
-    bits::words_for(ncols)
+const fn trailing_mask(ncols: usize) -> Word {
+    let tail = ncols % WORD_BITS;
+    if tail == 0 {
+        0
+    } else {
+        !((1u64 << tail) - 1)
+    }
 }
 
 impl BitMat {
+    /// Allocate an `nrows x ncols` zero matrix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nrows * words_for(ncols)` overflows `usize`.
     pub fn zeros(nrows: usize, ncols: usize) -> Self {
-        let words = words_for(ncols);
+        let words = bits::words_for(ncols);
         let len = nrows
             .checked_mul(words)
             .expect("BitMat dimensions overflow");
@@ -43,12 +57,48 @@ impl BitMat {
         m
     }
 
-    /// Build from a dense row-major byte buffer (LSB of each byte is used).
+    /// Construct a `BitMat` from raw row-major packed words, validating length
+    /// and that all trailing padding bits past `ncols` are zero.
+    pub fn try_from_raw(nrows: usize, ncols: usize, data: Vec<Word>) -> Result<Self, Gf2Error> {
+        let words = bits::words_for(ncols);
+        let expected = nrows
+            .checked_mul(words)
+            .ok_or_else(|| Gf2Error::Shape(format!("dimensions {nrows} x {ncols} overflow")))?;
+        if data.len() != expected {
+            return Err(Gf2Error::Shape(format!(
+                "raw word length {} does not match {nrows} x {ncols} ({expected} words)",
+                data.len()
+            )));
+        }
+        let mask = trailing_mask(ncols);
+        if mask != 0 && words > 0 {
+            for r in 0..nrows {
+                if data[r * words + (words - 1)] & mask != 0 {
+                    return Err(Gf2Error::Value(format!(
+                        "row {r} has nonzero trailing padding bits past column {ncols}"
+                    )));
+                }
+            }
+        }
+        Ok(BitMat {
+            nrows,
+            ncols,
+            words,
+            data,
+        })
+    }
+
+    /// Build from a dense row-major byte buffer (each byte reduced mod 2 via `b & 1`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buf.len() != nrows * ncols` or dimensions overflow.
     pub fn from_dense(nrows: usize, ncols: usize, buf: &[u8]) -> Self {
         Self::try_from_dense(nrows, ncols, buf).expect("invalid dense buffer length")
     }
 
-    /// Checked dense constructor; validates `buf.len() == nrows * ncols`.
+    /// Checked dense constructor; validates `buf.len() == nrows * ncols` and
+    /// reduces each byte modulo 2 (`b & 1`).
     pub fn try_from_dense(nrows: usize, ncols: usize, buf: &[u8]) -> Result<Self, Gf2Error> {
         let expected = nrows
             .checked_mul(ncols)
@@ -75,7 +125,11 @@ impl BitMat {
         Ok(m)
     }
 
-    /// Build from rows given as lists of column indices (duplicates cancel).
+    /// Build from rows given as lists of column indices (duplicates cancel mod 2).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any column index is `>= ncols`.
     pub fn from_supports(ncols: usize, rows: &[Vec<usize>]) -> Self {
         Self::try_from_supports(ncols, rows).expect("column index out of range")
     }
@@ -96,18 +150,56 @@ impl BitMat {
         Ok(m)
     }
 
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    #[inline]
+    pub fn words(&self) -> usize {
+        self.words
+    }
+
+    /// Underlying row-major packed word buffer (length `nrows * words`).
+    #[inline]
+    pub fn data(&self) -> &[Word] {
+        &self.data
+    }
+
     pub fn to_dense(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.nrows * self.ncols];
         for r in 0..self.nrows {
             let row = self.row(r);
             let dst = &mut out[r * self.ncols..(r + 1) * self.ncols];
             for c in bits::iter_ones(row) {
+                debug_assert!(c < self.ncols, "trailing padding bit set in BitMat row {r}");
                 dst[c] = 1;
             }
         }
         out
     }
 
+    /// Convert to a dual CSC/CSR [`SparseBinaryMatrix`].
+    pub fn to_sparse(&self) -> Result<SparseBinaryMatrix, Gf2Error> {
+        let mut columns = vec![Vec::new(); self.ncols];
+        for r in 0..self.nrows {
+            for c in bits::iter_ones(self.row(r)) {
+                columns[c].push(r);
+            }
+        }
+        SparseBinaryMatrix::from_columns(self.nrows, columns)
+    }
+
+    /// Packed words of row `r`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r >= self.nrows()`.
     #[inline]
     pub fn row(&self, r: usize) -> &[Word] {
         assert!(
@@ -118,6 +210,12 @@ impl BitMat {
         &self.data[r * self.words..(r + 1) * self.words]
     }
 
+    /// Mutable packed words of row `r`. Callers must keep trailing padding
+    /// bits past `self.ncols()` zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r >= self.nrows()`.
     #[inline]
     pub fn row_mut(&mut self, r: usize) -> &mut [Word] {
         assert!(
@@ -129,6 +227,11 @@ impl BitMat {
         &mut self.data[r * w..(r + 1) * w]
     }
 
+    /// Entry `(r, c)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r >= self.nrows()` or `c >= self.ncols()`.
     #[inline]
     pub fn get(&self, r: usize, c: usize) -> bool {
         assert!(
@@ -140,6 +243,11 @@ impl BitMat {
         (self.data[r * self.words + (c >> 6)] >> (c & 63)) & 1 == 1
     }
 
+    /// Toggle entry `(r, c)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r >= self.nrows()` or `c >= self.ncols()`.
     #[inline]
     pub fn flip(&mut self, r: usize, c: usize) {
         assert!(
@@ -151,6 +259,11 @@ impl BitMat {
         self.data[r * self.words + (c >> 6)] ^= 1u64 << (c & 63);
     }
 
+    /// Set entry `(r, c)` to 1.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r >= self.nrows()` or `c >= self.ncols()`.
     #[inline]
     pub fn set(&mut self, r: usize, c: usize) {
         assert!(
@@ -162,6 +275,11 @@ impl BitMat {
         self.data[r * self.words + (c >> 6)] |= 1u64 << (c & 63);
     }
 
+    /// Set entry `(r, c)` to 0.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r >= self.nrows()` or `c >= self.ncols()`.
     #[inline]
     pub fn unset(&mut self, r: usize, c: usize) {
         assert!(
@@ -173,6 +291,11 @@ impl BitMat {
         self.data[r * self.words + (c >> 6)] &= !(1u64 << (c & 63));
     }
 
+    /// Swap rows `a` and `b`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `a >= self.nrows()` or `b >= self.nrows()`.
     pub fn swap_rows(&mut self, a: usize, b: usize) {
         assert!(
             a < self.nrows && b < self.nrows,
@@ -189,6 +312,10 @@ impl BitMat {
     }
 
     /// `row[dst] ^= row[src]`, restricted to words `>= from_word`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `src >= self.nrows()` or `dst >= self.nrows()`.
     #[inline]
     pub fn xor_rows(&mut self, src: usize, dst: usize, from_word: usize) {
         assert!(
@@ -217,6 +344,11 @@ impl BitMat {
         }
     }
 
+    /// Hamming weight of row `r`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r >= self.nrows()`.
     pub fn row_weight(&self, r: usize) -> u32 {
         self.row(r).iter().map(|x| x.count_ones()).sum()
     }
@@ -483,12 +615,22 @@ impl BitMat {
     }
 
     /// Reduced basis of the quotient `ker(h_check) / rowspace(h_stab)`.
+    ///
+    /// Validates the CSS orthogonality precondition `h_check @ h_stab^T == 0 (mod 2)`
+    /// (equivalently `rowspace(h_stab) ⊆ ker(h_check)`), returning [`Gf2Error::Value`]
+    /// if violated.
     pub fn logical_basis(h_check: &BitMat, h_stab: &BitMat) -> Result<BitMat, Gf2Error> {
         if h_check.ncols != h_stab.ncols {
             return Err(Gf2Error::Shape(format!(
                 "column count mismatch: {} != {}",
                 h_check.ncols, h_stab.ncols
             )));
+        }
+        if !h_check.is_orthogonal(h_stab)? {
+            return Err(Gf2Error::Value(
+                "H_check and H_stab are not orthogonal over GF(2): H_check @ H_stab^T != 0"
+                    .to_string(),
+            ));
         }
         let n = h_check.ncols;
         let (stab_rref, stab_pivots) = h_stab.rref();
@@ -545,10 +687,14 @@ impl BitMat {
     }
 }
 
-/// Reduce `v` (bit-packed, length `== rref.words`) modulo the rowspace given by
+/// Reduce `v` (bit-packed, length `== rref.words()`) modulo the rowspace given by
 /// RREF rows and their pivot columns. Returns `true` iff the residual is zero.
 ///
-/// Callers must ensure bits at or above `rref.ncols` in `v` are zero.
+/// # Panics
+///
+/// Panics if `v.len() != rref.words()`, if `v` has nonzero trailing padding bits
+/// past `rref.ncols()`, if `pivots.len() > rref.nrows()`, or if any pivot column
+/// is `>= rref.ncols()`.
 pub fn reduce_in_place(v: &mut [Word], rref: &BitMat, pivots: &[usize]) -> bool {
     assert_eq!(
         v.len(),
@@ -557,6 +703,15 @@ pub fn reduce_in_place(v: &mut [Word], rref: &BitMat, pivots: &[usize]) -> bool 
         v.len(),
         rref.words
     );
+    let mask = trailing_mask(rref.ncols);
+    if mask != 0 && !v.is_empty() {
+        assert_eq!(
+            v[v.len() - 1] & mask,
+            0,
+            "packed vector has nonzero trailing padding bits past column {}",
+            rref.ncols
+        );
+    }
     assert!(
         pivots.len() <= rref.nrows,
         "more pivots ({}) than RREF rows ({})",
@@ -577,9 +732,9 @@ pub fn reduce_in_place(v: &mut [Word], rref: &BitMat, pivots: &[usize]) -> bool 
     v.iter().all(|&x| x == 0)
 }
 
-/// Pack a dense byte slice (LSB per byte) into `words_for(ncols)` `u64` words.
+/// Pack a dense byte slice (LSB per byte) into `bits::words_for(ncols)` `u64` words.
 pub fn pack(buf: &[u8], ncols: usize) -> Vec<Word> {
-    let mut out = vec![0u64; words_for(ncols)];
+    let mut out = vec![0u64; bits::words_for(ncols)];
     for (c, &b) in buf.iter().take(ncols).enumerate() {
         if b & 1 != 0 {
             out[c / WORD_BITS] |= 1u64 << (c % WORD_BITS);

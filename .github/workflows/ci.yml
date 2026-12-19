@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: ${{ matrix.python == '3.12' && 'clippy' || '' }}
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python }}
@@ -55,10 +55,31 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build extension
         run: uv run --no-sync maturin develop --release
-      - name: Lint & typecheck
+      - name: Lint, format & typecheck
         if: matrix.python == '3.12'
         run: |
           uv run --no-sync ruff check python tests
+          uv run --no-sync ruff format --check python tests
           uv run --no-sync pyright
       - name: Pytest
         run: uv run --no-sync pytest -q
+
+  abi3-wheel:
+    name: Wheel abi3 (build py3.14 -> test py3.10 + numpy 1.24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+      - name: Build abi3 wheel and sdist
+        run: |
+          uvx --from "maturin>=1.9,<2" maturin build --release --out dist
+          uvx --from "maturin>=1.9,<2" maturin sdist --out dist
+      - name: Test wheel on Python 3.10 with numpy 1.24 floor
+        run: |
+          uv venv --python 3.10 .venv-py310
+          uv pip install --python .venv-py310 dist/*.whl "numpy==1.24.4" "scipy>=1.10" "pytest>=8.0" "hypothesis>=6.100"
+          uv run --no-project --python .venv-py310 pytest -q

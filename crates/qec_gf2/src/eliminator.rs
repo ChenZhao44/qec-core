@@ -50,6 +50,8 @@ pub struct ColumnEliminator {
     upper: Vec<Word>,
     /// The last pushed column, reduced.
     column: Vec<Word>,
+    /// Whether the most recently pushed column was dependent.
+    last_pushed_dependent: bool,
     target: Vec<Word>,
     scratch: Vec<Word>,
 }
@@ -66,6 +68,7 @@ impl ColumnEliminator {
             masks: Vec::new(),
             upper: Vec::new(),
             column: Vec::new(),
+            last_pushed_dependent: false,
             target: Vec::new(),
             scratch: Vec::new(),
         };
@@ -78,6 +81,7 @@ impl ColumnEliminator {
         self.rows = rows;
         self.stride = bits::words_for(rows);
         self.rank = 0;
+        self.last_pushed_dependent = false;
         self.position.clear();
         self.position.extend(0..rows);
         self.row_at.clear();
@@ -91,6 +95,10 @@ impl ColumnEliminator {
     }
 
     /// Adds zero rows; earlier columns have no entries in them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rows < self.rows()`.
     pub fn grow_rows(&mut self, rows: usize) {
         assert!(
             rows >= self.rows,
@@ -126,6 +134,10 @@ impl ColumnEliminator {
     }
 
     /// The row holding pivot `pivot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pivot >= self.rank()`.
     pub fn pivot_row(&self, pivot: usize) -> usize {
         assert!(
             pivot < self.rank,
@@ -141,21 +153,35 @@ impl ColumnEliminator {
         &self.column[..bits::words_for(self.rows)]
     }
 
-    /// Reduces the column with ones at `rows` (repeats cancel) and records it
+    /// Reduces the column with ones at `rows` (repeats cancel mod 2) and records it
     /// as the next pivot when it is independent of the earlier ones.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any index in `rows` is `>= self.rows()`.
     pub fn push_column(&mut self, rows: &[u32]) -> Pushed {
         let used = bits::words_for(self.rows);
         let mut column = std::mem::take(&mut self.column);
         column[..used].fill(0);
         for &row in rows {
-            bits::flip(&mut column, self.position[row as usize]);
+            let r = row as usize;
+            assert!(
+                r < self.rows,
+                "row index {r} out of range for {} rows",
+                self.rows
+            );
+            bits::flip(&mut column, self.position[r]);
         }
         self.apply(&mut column);
         let pushed = match bits::next_one(&column, self.rank, self.rows) {
-            None => Pushed::Dependent,
+            None => {
+                self.last_pushed_dependent = true;
+                Pushed::Dependent
+            }
             Some(at) => {
                 self.exchange(&mut column, self.rank, at);
                 self.record(&column);
+                self.last_pushed_dependent = false;
                 Pushed::Pivot(self.rank - 1)
             }
         };
@@ -164,26 +190,54 @@ impl ColumnEliminator {
     }
 
     /// Coefficients over the pivots of the last pushed column, which must
-    /// have been dependent.
+    /// have been [`Pushed::Dependent`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the most recent [`push_column`](Self::push_column) call did not
+    /// return [`Pushed::Dependent`].
     pub fn last_coefficients(&mut self, coefficients: &mut BitVec) {
+        assert!(
+            self.last_pushed_dependent,
+            "last_coefficients called when the last pushed column was not dependent"
+        );
         let column = std::mem::take(&mut self.column);
         self.coefficients_of(&column, coefficients);
         self.column = column;
     }
 
-    /// Sets the target to the vector with ones at `rows` (repeats cancel).
+    /// Sets the target to the vector with ones at `rows` (repeats cancel mod 2).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any index in `rows` is `>= self.rows()`.
     pub fn set_target(&mut self, rows: &[u32]) {
         let mut target = std::mem::take(&mut self.target);
         target.fill(0);
         for &row in rows {
-            bits::flip(&mut target, self.position[row as usize]);
+            let r = row as usize;
+            assert!(
+                r < self.rows,
+                "target row index {r} out of range for {} rows",
+                self.rows
+            );
+            bits::flip(&mut target, self.position[r]);
         }
         self.apply(&mut target);
         self.target = target;
     }
 
     /// Flips one row of the target.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.rows()`.
     pub fn flip_target_row(&mut self, row: usize) {
+        assert!(
+            row < self.rows,
+            "target row index {row} out of range for {} rows",
+            self.rows
+        );
         let mut unit = std::mem::take(&mut self.scratch);
         unit.fill(0);
         bits::set(&mut unit, self.position[row]);
@@ -197,8 +251,11 @@ impl ColumnEliminator {
         !bits::any_in(&self.target, self.rank, self.rows)
     }
 
-    /// Coefficients over the pivots solving for the target's pivot rows; the
-    /// solution when the target is in the span.
+    /// Coefficients over the pivots solving for the target's pivot rows.
+    ///
+    /// When [`target_in_span`](Self::target_in_span) is `true`, this is the
+    /// unique solution over the pivots; when `false`, it solves only the
+    /// pivot-row projection of the target.
     pub fn solve_target(&mut self, coefficients: &mut BitVec) {
         let target = std::mem::take(&mut self.target);
         self.coefficients_of(&target, coefficients);

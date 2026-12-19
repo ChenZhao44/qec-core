@@ -1,5 +1,5 @@
 use crate::bits;
-use crate::{BitVec, ColumnEliminator, Gf2Error, Reduction};
+use crate::{BitMat, BitVec, ColumnEliminator, Gf2Error, Reduction};
 
 /// A sparse binary matrix kept in both compressed column and compressed row
 /// form; every column's rows and every row's columns are ascending.
@@ -144,18 +144,30 @@ impl SparseBinaryMatrix {
     }
 
     /// The ascending rows of column `col`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `col >= self.cols()`.
     #[inline]
     pub fn column(&self, col: usize) -> &[u32] {
         &self.row_idx[self.col_ptr[col]..self.col_ptr[col + 1]]
     }
 
     /// The ascending columns of row `row`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.rows()`.
     #[inline]
     pub fn row(&self, row: usize) -> &[u32] {
         &self.col_idx[self.row_ptr[row]..self.row_ptr[row + 1]]
     }
 
-    /// `H e` for one byte per column, nonzero bytes being ones.
+    /// `H e` for one byte per column, any nonzero byte treated as `1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `error.len() != self.cols()`.
     pub fn syndrome(&self, error: &[u8]) -> Vec<u8> {
         assert_eq!(
             error.len(),
@@ -171,6 +183,11 @@ impl SparseBinaryMatrix {
             .collect()
     }
 
+    /// Compute `H x` over GF(2).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x.len() != self.cols()`.
     pub fn mul_bitvec(&self, x: &BitVec) -> BitVec {
         assert_eq!(x.len(), self.cols, "vector length does not match columns");
         let mut y = BitVec::zeros(self.rows);
@@ -190,6 +207,17 @@ impl SparseBinaryMatrix {
             }
         }
         dense
+    }
+
+    /// Convert to a bit-packed dense [`BitMat`].
+    pub fn to_bitmat(&self) -> BitMat {
+        let mut m = BitMat::zeros(self.rows, self.cols);
+        for c in 0..self.cols {
+            for &r in self.column(c) {
+                m.set(r as usize, c);
+            }
+        }
+        m
     }
 
     pub fn rank(&self) -> usize {

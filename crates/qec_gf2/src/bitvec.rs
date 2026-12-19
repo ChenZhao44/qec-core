@@ -26,6 +26,11 @@ impl BitVec {
         v
     }
 
+    /// Build a vector of length `len` with ones at `ones` (idempotent on duplicates).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any index in `ones` is `>= len`.
     pub fn from_ones(len: usize, ones: &[usize]) -> Self {
         let mut v = Self::zeros(len);
         for &i in ones {
@@ -42,18 +47,33 @@ impl BitVec {
         self.len == 0
     }
 
+    /// Value of bit `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn get(&self, i: usize) -> bool {
         assert!(i < self.len, "bit {i} out of range for length {}", self.len);
         bits::get(&self.words, i)
     }
 
+    /// Set bit `i` to `value`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn set(&mut self, i: usize, value: bool) {
         assert!(i < self.len, "bit {i} out of range for length {}", self.len);
         bits::assign(&mut self.words, i, value);
     }
 
+    /// Flip bit `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()`.
     #[inline]
     pub fn flip(&mut self, i: usize) {
         assert!(i < self.len, "bit {i} out of range for length {}", self.len);
@@ -89,6 +109,11 @@ impl BitVec {
         bits::iter_ones(&self.words)
     }
 
+    /// In-place XOR with `other`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.len() != other.len()`.
     pub fn xor_assign(&mut self, other: &BitVec) {
         assert_eq!(self.len, other.len, "bit vector lengths differ");
         bits::xor_assign(&mut self.words, &other.words);

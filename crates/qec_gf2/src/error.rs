@@ -1,6 +1,7 @@
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Gf2Error {
     /// Inconsistent dimensions or index pointer arrays.
     Shape(String),
