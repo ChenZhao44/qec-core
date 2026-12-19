@@ -438,3 +438,82 @@ def test_hypothesis_d6_and_abelian_two_block(which: str, data: st.DataObject) ->
         lz = hz.to_cyclic_with_variable_generators(lx.variable_generators, lx.cosets)
         assert np.array_equal(lz.variable_perm, lx.variable_perm)
         assert np.array_equal(lz.check.to_dense(), dz[np.ix_(lz.check_perm, lz.variable_perm)])
+
+
+def test_coset_space_option_b_kasai_analog_and_pickle() -> None:
+    # G = S3 x Z8 (order 48), H = C2 x {0} (order 2) -> degree 24
+    s3_tbl = _dihedral_table(3)
+    n = 48
+    tbl = np.zeros((n, n), dtype=np.int64)
+    for a1 in range(6):
+        for b1 in range(8):
+            for a2 in range(6):
+                for b2 in range(8):
+                    tbl[a1 * 8 + b1, a2 * 8 + b2] = int(s3_tbl[a1, a2]) * 8 + (b1 + b2) % 8
+    g = FiniteGroup.from_mul_table(tbl)
+    h = [0, 3 * 8]  # C2 x {0}
+
+    assert g.is_subgroup(h)
+    assert not g.is_normal_subgroup(h)
+    assert len(g.normalizer(h)) == 16
+    assert g.core(h) == [0]
+
+    a = [0, 1 * 8 + 1, 4 * 8 + 3]
+    b = [0, 2, 3 * 8 + 5]
+    hx, hz = GroupAlgebraParityCheck.two_block(g, a, b, stabilizer=h)
+    assert not hx.is_regular
+    assert hx.degree == 24
+    assert hx.stabilizer == h
+    assert len(hx.coset_reps) == 24
+    assert hx.shape == (24, 48)
+
+    css = CSSCode(hx.to_scipy_csr(), hz.to_scipy_csr())
+    assert css.n == 48
+
+    # Quotient by N = S3 x {0} -> regular Z8 (degree 8, multiplier 3)
+    n_s3 = [s * 8 for s in range(6)]
+    q_hx, proj = hx.quotient(n_s3)
+    assert q_hx.is_regular
+    assert q_hx.degree == 8
+    assert proj.shape == (24,)
+    phi_c = np.zeros((48, 16), dtype=np.uint8)
+    for j in range(2):
+        for p in range(24):
+            phi_c[j * 24 + p, j * 8 + int(proj[p])] = 1
+    phi_r = np.zeros((24, 8), dtype=np.uint8)
+    for p in range(24):
+        phi_r[p, int(proj[p])] = 1
+    assert np.array_equal((hx.to_dense() @ phi_c) % 2, (phi_r @ q_hx.to_dense()) % 2)
+
+    # Cyclic lift with shared variable permutation
+    lx = hx.to_cyclic(3 * 8 + 1, cosets="left")
+    assert lx.check.lift == 8
+    assert np.array_equal(
+        lx.check.to_dense(), hx.to_dense()[np.ix_(lx.check_perm, lx.variable_perm)]
+    )
+    lz = hz.to_cyclic_with_variable_generators(lx.variable_generators, lx.cosets)
+    assert np.array_equal(lz.variable_perm, lx.variable_perm)
+
+    # Monomial Left + polynomial Right round-trip via from_matrix(stabilizer=h)
+    mono = GroupAlgebraParityCheck(
+        g, (1, 2), [(0, 0, "L", [4 * 8 + 3]), (0, 1, "R", [2, 3 * 8 + 5])], stabilizer=h
+    )
+    mono_re = GroupAlgebraParityCheck.from_matrix(
+        mono.to_dense(), group=g, sides="LR", stabilizer=h
+    )
+    assert mono_re == mono
+
+    # Pickle round-trip preserves non-regular stabilizer across all protocols (including subclass)
+    sub = _SubGA.from_matrix(mono.to_dense(), group=g, sides="LR", stabilizer=h)
+    assert type(sub) is _SubGA and sub.tag == "ga-init"
+    assert sub.stabilizer == h and sub.degree == 24
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored = pickle.loads(pickle.dumps(hx, protocol=proto))
+        assert type(restored) is GroupAlgebraParityCheck
+        assert restored == hx
+        assert restored.stabilizer == h
+        assert restored.degree == 24
+        restored_sub = pickle.loads(pickle.dumps(sub, protocol=proto))
+        assert type(restored_sub) is _SubGA
+        assert restored_sub == sub
+        assert restored_sub.stabilizer == h

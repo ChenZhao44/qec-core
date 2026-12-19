@@ -343,11 +343,13 @@ def _normalize_sides(sides: Any, block_rows: int, block_cols: int) -> list[list[
 
 
 class GroupAlgebraParityCheck(_core.GroupAlgebraParityCheck):
-    """Algebraic description of a block parity-check matrix over ``F_2[G]``.
+    """Algebraic description of a block parity-check matrix over ``F_2[G]``
+    acting on left cosets ``G / H`` (default ``stabilizer=None`` is the regular
+    representation ``H = {0}`` of degree ``|G|``).
 
     Action conventions (column-vector action, matching ``qec-codes``):
-    - ``"L"`` / ``"left"``: ``L(g)`` has ``M[g * c, c] = 1``.
-    - ``"R"`` / ``"right"``: ``R(g)`` has ``M[c * g, c] = 1``.
+    - ``"L"`` / ``"left"``: ``L_H(g)`` maps ``x H -> (g * x) H`` (``M[g * c, c] = 1``).
+    - ``"R"`` / ``"right"``: ``R_H(h)`` maps ``x H -> (x * h) H`` (requires ``h in N_G(H)``).
     """
 
     def __new__(
@@ -356,11 +358,12 @@ class GroupAlgebraParityCheck(_core.GroupAlgebraParityCheck):
         block_shape: Any = None,
         blocks: Any = None,
         *,
+        stabilizer: Any | None = None,
         _inner: _core.GroupAlgebraParityCheck | None = None,
     ) -> _G:
         if _inner is not None:
             return cast(_G, super().__new__(cls, _inner=_inner))
-        return cast(_G, super().__new__(cls, group, block_shape, blocks))
+        return cast(_G, super().__new__(cls, group, block_shape, blocks, stabilizer=stabilizer))
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         pass
@@ -379,9 +382,10 @@ class GroupAlgebraParityCheck(_core.GroupAlgebraParityCheck):
         *,
         group: _core.FiniteGroup,
         sides: Any,
+        stabilizer: Any | None = None,
     ) -> _G:
         """Import and verify a dense, sparse, ``SparseParityCheck``, or ``CyclicParityCheck``
-        matrix over ``group``.
+        matrix over ``group`` acting on left cosets ``G / H``.
 
         ``sides`` may be a 2D ``(block_rows, block_cols)`` grid of ``"L"``/``"R"`` entries,
         or a 1D length-``block_cols`` string/sequence (e.g. ``"LR"``) broadcast across rows.
@@ -395,14 +399,22 @@ class GroupAlgebraParityCheck(_core.GroupAlgebraParityCheck):
             sp_h = h.to_sparse()
         else:
             sp_h = SparseParityCheck.from_matrix(h)
-        order = group.order
+        if stabilizer is None:
+            degree = group.order
+        else:
+            # Validate stabilizer size cleanly before computing block shape.
+            stab_list = list(stabilizer)
+            if not stab_list or group.order % len(stab_list) != 0:
+                # Let Rust produce the exact validation error.
+                return cast(_G, cls.from_sparse(sp_h, group, [], stabilizer=stabilizer))
+            degree = group.order // len(stab_list)
         m, n = sp_h.shape
-        if m == 0 or n == 0 or m % order != 0 or n % order != 0:
+        if m == 0 or n == 0 or m % degree != 0 or n % degree != 0:
             raise ValueError(
-                f"matrix shape {(m, n)} must be positive multiples of group order {order}"
+                f"matrix shape {(m, n)} must be positive multiples of coset degree {degree}"
             )
-        norm_sides = _normalize_sides(sides, m // order, n // order)
-        return cast(_G, cls.from_sparse(sp_h, group, norm_sides))
+        norm_sides = _normalize_sides(sides, m // degree, n // degree)
+        return cast(_G, cls.from_sparse(sp_h, group, norm_sides, stabilizer=stabilizer))
 
     @property
     def group(self) -> FiniteGroup:

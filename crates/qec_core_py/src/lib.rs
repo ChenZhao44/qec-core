@@ -49,8 +49,14 @@ type RawCyclicLift<'py> = (
     bool,
 );
 type GroupAlgebraReduce<'py> = (
-    Bound<'py, PyType>,
-    (PyFiniteGroup, (usize, usize), Vec<GroupBlockTuple>),
+    Py<PyAny>,
+    (
+        Bound<'py, PyType>,
+        PyFiniteGroup,
+        (usize, usize),
+        Vec<GroupBlockTuple>,
+        Option<Vec<usize>>,
+    ),
     Option<Py<PyAny>>,
 );
 type FiniteGroupReduce<'py> = (
@@ -1314,6 +1320,15 @@ impl PyFiniteGroup {
         Ok(py.detach(|| inner.conjugacy_classes()))
     }
 
+    fn is_subgroup(&self, elems: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let parsed = match extract_usize_vec(elems, "elems", true) {
+            Ok(v) => v,
+            Err(err) if err.is_instance_of::<PyIndexError>(elems.py()) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        Ok(self.inner.is_subgroup(&parsed))
+    }
+
     fn is_normal_subgroup(&self, elems: &Bound<'_, PyAny>) -> PyResult<bool> {
         let parsed = match extract_usize_vec(elems, "elems", true) {
             Ok(v) => v,
@@ -1321,6 +1336,19 @@ impl PyFiniteGroup {
             Err(err) => return Err(err),
         };
         Ok(self.inner.is_normal_subgroup(&parsed))
+    }
+
+    fn normalizer(&self, py: Python<'_>, subgroup: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let sub = extract_usize_vec(subgroup, "subgroup", true)?;
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| inner.normalizer(&sub))
+            .map_err(graph_err_to_py)
+    }
+
+    fn core(&self, py: Python<'_>, subgroup: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let sub = extract_usize_vec(subgroup, "subgroup", true)?;
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| inner.core(&sub)).map_err(graph_err_to_py)
     }
 
     #[pyo3(signature = (limit=None))]
@@ -1527,11 +1555,12 @@ fn extract_sides_grid(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Side>>> {
 #[pymethods]
 impl PyGroupAlgebraParityCheck {
     #[new]
-    #[pyo3(signature = (group=None, block_shape=None, blocks=None, *, _inner=None))]
+    #[pyo3(signature = (group=None, block_shape=None, blocks=None, *, stabilizer=None, _inner=None))]
     fn new(
         group: Option<PyRef<'_, PyFiniteGroup>>,
         block_shape: Option<&Bound<'_, PyAny>>,
         blocks: Option<&Bound<'_, PyAny>>,
+        stabilizer: Option<&Bound<'_, PyAny>>,
         _inner: Option<PyRef<'_, PyGroupAlgebraParityCheck>>,
     ) -> PyResult<Self> {
         if let Some(inner) = _inner {
@@ -1545,24 +1574,45 @@ impl PyGroupAlgebraParityCheck {
         let blocks = blocks.ok_or_else(|| PyTypeError::new_err("blocks is required"))?;
         let (br, bc) = extract_block_shape(block_shape)?;
         let parsed_blocks = extract_group_blocks(blocks)?;
-        let inner = GroupAlgebraParityCheck::new(Arc::clone(&group.inner), br, bc, parsed_blocks)
-            .map_err(graph_err_to_py)?;
+        let stab_vec = match stabilizer {
+            Some(obj) => Some(extract_usize_vec(obj, "stabilizer", true)?),
+            None => None,
+        };
+        let inner = GroupAlgebraParityCheck::with_stabilizer(
+            Arc::clone(&group.inner),
+            stab_vec.as_deref(),
+            br,
+            bc,
+            parsed_blocks,
+        )
+        .map_err(graph_err_to_py)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
     }
 
     #[classmethod]
+    #[pyo3(signature = (group, a_elems, b_elems, *, stabilizer=None))]
     fn two_block(
         cls: &Bound<'_, PyType>,
         group: PyRef<'_, PyFiniteGroup>,
         a_elems: &Bound<'_, PyAny>,
         b_elems: &Bound<'_, PyAny>,
+        stabilizer: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         let a = extract_usize_vec(a_elems, "a_elems", true)?;
         let b = extract_usize_vec(b_elems, "b_elems", true)?;
-        let (hx, hz) = GroupAlgebraParityCheck::two_block(Arc::clone(&group.inner), &a, &b)
-            .map_err(graph_err_to_py)?;
+        let stab_vec = match stabilizer {
+            Some(obj) => Some(extract_usize_vec(obj, "stabilizer", true)?),
+            None => None,
+        };
+        let (hx, hz) = GroupAlgebraParityCheck::two_block_with_stabilizer(
+            Arc::clone(&group.inner),
+            stab_vec.as_deref(),
+            &a,
+            &b,
+        )
+        .map_err(graph_err_to_py)?;
         Ok((
             Self::wrap_for_cls(cls, Arc::new(hx))?,
             Self::wrap_for_cls(cls, Arc::new(hz))?,
@@ -1570,18 +1620,31 @@ impl PyGroupAlgebraParityCheck {
     }
 
     #[classmethod]
+    #[pyo3(signature = (h, group, sides, *, stabilizer=None))]
     fn from_sparse(
         cls: &Bound<'_, PyType>,
         py: Python<'_>,
         h: PyRef<'_, PySparseParityCheck>,
         group: PyRef<'_, PyFiniteGroup>,
         sides: &Bound<'_, PyAny>,
+        stabilizer: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let grid = extract_sides_grid(sides)?;
+        let stab_vec = match stabilizer {
+            Some(obj) => Some(extract_usize_vec(obj, "stabilizer", true)?),
+            None => None,
+        };
         let sp = Arc::clone(&h.inner);
         let grp = Arc::clone(&group.inner);
         let inner = py
-            .detach(|| GroupAlgebraParityCheck::from_matrix(sp.as_ref(), grp, &grid))
+            .detach(|| {
+                GroupAlgebraParityCheck::from_matrix_with_stabilizer(
+                    sp.as_ref(),
+                    grp,
+                    stab_vec.as_deref(),
+                    &grid,
+                )
+            })
             .map_err(graph_err_to_py)?;
         Self::wrap_for_cls(cls, Arc::new(inner))
     }
@@ -1591,6 +1654,26 @@ impl PyGroupAlgebraParityCheck {
         PyFiniteGroup {
             inner: Arc::clone(self.inner.group()),
         }
+    }
+
+    #[getter]
+    fn stabilizer(&self) -> Vec<usize> {
+        self.inner.stabilizer().to_vec()
+    }
+
+    #[getter]
+    fn degree(&self) -> usize {
+        self.inner.degree()
+    }
+
+    #[getter]
+    fn coset_reps(&self) -> PyResult<Vec<usize>> {
+        self.inner.coset_reps().map_err(graph_err_to_py)
+    }
+
+    #[getter]
+    fn is_regular(&self) -> bool {
+        self.inner.is_regular()
     }
 
     #[getter]
@@ -1720,24 +1803,80 @@ impl PyGroupAlgebraParityCheck {
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<GroupAlgebraReduce<'py>> {
+        let py = slf.py();
         let state = instance_dict_state(slf.as_any())?;
         let borrowed = slf.borrow();
+        let stab = if borrowed.inner.is_regular() {
+            None
+        } else {
+            Some(borrowed.inner.stabilizer().to_vec())
+        };
+        let unpickler = py
+            .import("qec_core._core")?
+            .getattr("_unpickle_group_algebra")?;
         Ok((
-            slf.get_type(),
-            (borrowed.group(), borrowed.block_shape(), borrowed.blocks()),
+            unpickler.unbind(),
+            (
+                slf.get_type(),
+                borrowed.group(),
+                borrowed.block_shape(),
+                borrowed.blocks(),
+                stab,
+            ),
             state,
         ))
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "GroupAlgebraParityCheck(shape={:?}, block_shape={:?}, group_order={}, num_base_edges={})",
-            self.shape(),
-            self.block_shape(),
-            self.inner.group().order(),
-            self.inner.num_base_edges(),
-        )
+        if self.inner.is_regular() {
+            format!(
+                "GroupAlgebraParityCheck(shape={:?}, block_shape={:?}, group_order={}, num_base_edges={})",
+                self.shape(),
+                self.block_shape(),
+                self.inner.group().order(),
+                self.inner.num_base_edges(),
+            )
+        } else {
+            format!(
+                "GroupAlgebraParityCheck(shape={:?}, block_shape={:?}, group_order={}, degree={}, num_base_edges={})",
+                self.shape(),
+                self.block_shape(),
+                self.inner.group().order(),
+                self.inner.degree(),
+                self.inner.num_base_edges(),
+            )
+        }
     }
+}
+
+#[pyfunction]
+fn _unpickle_group_algebra(
+    cls: &Bound<'_, PyType>,
+    group: PyRef<'_, PyFiniteGroup>,
+    block_shape: &Bound<'_, PyAny>,
+    blocks: &Bound<'_, PyAny>,
+    stabilizer: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if !cls.is_subclass_of::<PyGroupAlgebraParityCheck>()? {
+        return Err(PyTypeError::new_err(
+            "cls must be GroupAlgebraParityCheck or a subclass",
+        ));
+    }
+    let (br, bc) = extract_block_shape(block_shape)?;
+    let parsed_blocks = extract_group_blocks(blocks)?;
+    let stab_vec = match stabilizer {
+        Some(obj) => Some(extract_usize_vec(obj, "stabilizer", true)?),
+        None => None,
+    };
+    let inner = GroupAlgebraParityCheck::with_stabilizer(
+        Arc::clone(&group.inner),
+        stab_vec.as_deref(),
+        br,
+        bc,
+        parsed_blocks,
+    )
+    .map_err(graph_err_to_py)?;
+    PyGroupAlgebraParityCheck::wrap_for_cls(cls, Arc::new(inner))
 }
 
 impl PyGroupAlgebraParityCheck {
@@ -1787,6 +1926,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gf2_css_logicals, m)?)?;
     m.add_function(wrap_pyfunction!(gf2_css_logicals_csr, m)?)?;
     m.add_function(wrap_pyfunction!(_unpickle_finite_group, m)?)?;
+    m.add_function(wrap_pyfunction!(_unpickle_group_algebra, m)?)?;
     m.add_class::<PySparseParityCheck>()?;
     m.add_class::<PyCyclicParityCheck>()?;
     m.add_class::<PyFiniteGroup>()?;

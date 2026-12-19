@@ -788,3 +788,197 @@ fn deterministic_randomized_universal_lift_property_test() {
         "expected plenty of Ok lifts, got {ok_count}"
     );
 }
+
+fn direct_product_group(g: &FiniteGroup, h: &FiniteGroup) -> Arc<FiniteGroup> {
+    let ng = g.order();
+    let nh = h.order();
+    let n = ng * nh;
+    let mut mul = vec![0u32; n * n];
+    for a1 in 0..ng {
+        for b1 in 0..nh {
+            let i = a1 * nh + b1;
+            for a2 in 0..ng {
+                for b2 in 0..nh {
+                    let j = a2 * nh + b2;
+                    mul[i * n + j] = (g.mul(a1, a2) * nh + h.mul(b1, b2)) as u32;
+                }
+            }
+        }
+    }
+    Arc::new(FiniteGroup::from_mul_table(n, mul).unwrap())
+}
+
+#[test]
+fn coset_representation_kasai_analog_quotient_cyclic_and_from_matrix() {
+    // Kasai P=96 analog: G = S3 x Z8 (order 48), H = C2 x {0} (order 2) -> degree 24!
+    // S3 = D3: 0..3 rotations, 3..6 reflections; C2 = {0, 3}.
+    let s3 = dihedral_group(3);
+    let z8 = FiniteGroup::cyclic(8).unwrap();
+    let g = direct_product_group(&s3, &z8);
+    let idx = |s_elem: usize, z_elem: usize| s_elem * 8 + z_elem;
+    let h = vec![idx(0, 0), idx(3, 0)]; // C2 x {0}
+
+    assert!(g.is_subgroup(&h));
+    assert!(!g.is_normal_subgroup(&h));
+    assert_eq!(g.core(&h).unwrap(), vec![0]); // core-free!
+                                              // Normalizer N_G(H) = C2 x Z8 (order 16)
+    let norm = g.normalizer(&h).unwrap();
+    assert_eq!(norm.len(), 16);
+
+    // Build 2-block CSS code over G/H: Left block uses arbitrary G, Right block uses N_G(H)
+    let a = vec![idx(0, 0), idx(1, 1), idx(4, 3)]; // includes non-normalizer S3 elems!
+    let b = vec![idx(0, 0), idx(0, 2), idx(3, 5)]; // all in N_G(H) = C2 x Z8
+    let (hx, hz) =
+        GroupAlgebraParityCheck::two_block_with_stabilizer(Arc::clone(&g), Some(&h), &a, &b)
+            .unwrap();
+    assert!(!hx.is_regular());
+    assert_eq!(hx.degree(), 24);
+    assert_eq!(hx.stabilizer(), &h[..]);
+    assert_eq!(hx.num_checks(), 24);
+    assert_eq!(hx.num_variables(), 48);
+
+    // CSS orthogonality Hx * Hz^T == 0 (mod 2)
+    let dx = dense_from_sparse(&hx.to_sparse().unwrap());
+    let dz = dense_from_sparse(&hz.to_sparse().unwrap());
+    let prod = dense_matmul_mod2(&dx, &dense_transpose(&dz));
+    assert!(prod.iter().all(|row| row.iter().all(|&x| x == 0)));
+
+    // Transpose round-trip
+    assert_eq!(
+        dense_from_sparse(&hx.transpose().to_sparse().unwrap()),
+        dense_transpose(&dx)
+    );
+    assert_eq!(hx.transpose().transpose(), hx);
+
+    // Right element outside N_G(H) must be rejected
+    assert!(matches!(
+        GroupAlgebraParityCheck::two_block_with_stabilizer(
+            Arc::clone(&g),
+            Some(&h),
+            &a,
+            &[idx(1, 0)]
+        ),
+        Err(GraphError::Value(_))
+    ));
+
+    // Quotient by N = S3 x {0} (order 6) -> regular Z8 (degree 8, multiplier [NH:H] = 3)!
+    let n_s3: Vec<usize> = (0..6).map(|s| idx(s, 0)).collect();
+    let (q_s3, proj_s3) = hx.quotient(&n_s3).unwrap();
+    assert_eq!(q_s3.group().order(), 8);
+    assert!(q_s3.is_regular());
+    assert_eq!(q_s3.degree(), 8);
+    assert_eq!(proj_s3.len(), 24);
+    // Verify H * Phi_cols == Phi_rows * H_bar (exact lifting!)
+    let mut phi_c = vec![vec![0u8; 16]; 48];
+    for j in 0..2 {
+        for p in 0..24 {
+            phi_c[j * 24 + p][j * 8 + proj_s3[p]] = 1;
+        }
+    }
+    let mut phi_r = vec![vec![0u8; 8]; 24];
+    for p in 0..24 {
+        phi_r[p][proj_s3[p]] = 1;
+    }
+    assert_eq!(
+        dense_matmul_mod2(&dx, &phi_c),
+        dense_matmul_mod2(&phi_r, &dense_from_sparse(&q_s3.to_sparse().unwrap()))
+    );
+
+    // Quotient by N = {0} x <4> (order 2) -> S3 x Z4 over C2 (degree 12, multiplier 2)!
+    let n_z2 = vec![idx(0, 0), idx(0, 4)];
+    let (q_z2, proj_z2) = hx.quotient(&n_z2).unwrap();
+    assert_eq!(q_z2.group().order(), 24);
+    assert!(!q_z2.is_regular());
+    assert_eq!(q_z2.degree(), 12);
+    assert_eq!(proj_z2.len(), 24);
+    let mut phi_c2 = vec![vec![0u8; 24]; 48];
+    for j in 0..2 {
+        for p in 0..24 {
+            phi_c2[j * 24 + p][j * 12 + proj_z2[p]] = 1;
+        }
+    }
+    let mut phi_r2 = vec![vec![0u8; 12]; 24];
+    for p in 0..24 {
+        phi_r2[p][proj_z2[p]] = 1;
+    }
+    assert_eq!(
+        dense_matmul_mod2(&dx, &phi_c2),
+        dense_matmul_mod2(&phi_r2, &dense_from_sparse(&q_z2.to_sparse().unwrap()))
+    );
+
+    // to_cyclic (Left cosets): u = (3, 2) in N_G(H) has element_order 4, orbit length 4 on G/H;
+    // u_h = (3, 0) in H has element_order 2 in G, orbit length 1 on G/H!
+    let lx = hx.to_cyclic(idx(3, 2), Side::Left).unwrap();
+    assert_eq!(lx.check.lift(), 4);
+    verify_lift_exact(&hx, &lx);
+    let lz = hz
+        .to_cyclic_with_variable_generators(&lx.variable_generators, lx.cosets)
+        .unwrap();
+    assert_eq!(lz.variable_perm, lx.variable_perm);
+    verify_lift_exact(&hz, &lz);
+
+    // u = (3, 0) in H has orbit length z = 1 < element_order(u) = 2!
+    let lx_z1 = hx.to_cyclic(idx(3, 0), Side::Left).unwrap();
+    assert_eq!(lx_z1.check.lift(), 1);
+    verify_lift_exact(&hx, &lx_z1);
+
+    // Left-coset generator outside N_G(H) rejected
+    assert!(matches!(
+        hx.to_cyclic(idx(1, 0), Side::Left),
+        Err(GraphError::Value(_))
+    ));
+
+    // Right-coset family on all-Left monomial matrix (Kasai style):
+    // w = (1, 1) has order 24 and acts freely on all 24 points of (S3 x Z8) / C2!
+    let mono_left = GroupAlgebraParityCheck::with_stabilizer(
+        Arc::clone(&g),
+        Some(&h),
+        1,
+        2,
+        vec![
+            GroupBlock {
+                row: 0,
+                col: 0,
+                side: Side::Left,
+                elems: vec![idx(4, 3)],
+            },
+            GroupBlock {
+                row: 0,
+                col: 1,
+                side: Side::Right,
+                elems: vec![idx(0, 2), idx(3, 5)],
+            },
+        ],
+    )
+    .unwrap();
+    let lift_r24 = mono_left.to_cyclic(idx(1, 1), Side::Right).unwrap();
+    assert_eq!(lift_r24.check.lift(), 24);
+    verify_lift_exact(&mono_left, &lift_r24);
+
+    // Non-free Right-coset generator w = (3, 0) (reflection fixing coset H) -> Err!
+    assert!(matches!(
+        mono_left.to_cyclic(idx(3, 0), Side::Right),
+        Err(GraphError::Value(_))
+    ));
+
+    // from_matrix_with_stabilizer recovers monomial Left + polynomial Right blocks!
+    let re = GroupAlgebraParityCheck::from_matrix_with_stabilizer(
+        &mono_left.to_sparse().unwrap(),
+        Arc::clone(&g),
+        Some(&h),
+        &[vec![Side::Left, Side::Right]],
+    )
+    .unwrap();
+    assert_eq!(re, mono_left);
+
+    // Polynomial Left block on non-regular space rejected by from_matrix_with_stabilizer
+    assert!(matches!(
+        GroupAlgebraParityCheck::from_matrix_with_stabilizer(
+            &hx.to_sparse().unwrap(),
+            Arc::clone(&g),
+            Some(&h),
+            &[vec![Side::Left, Side::Right]],
+        ),
+        Err(GraphError::Value(_))
+    ));
+}
