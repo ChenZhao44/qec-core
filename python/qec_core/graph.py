@@ -43,7 +43,7 @@ def _validate_lift(lift: Any) -> int:
 
 
 def _wrap_sparse(cls: type[_S], raw: _core.SparseParityCheck) -> _S:
-    return cast(_S, _core.SparseParityCheck.__new__(cls, _inner=raw))
+    return cls(_inner=raw)
 
 
 class SparseParityCheck(_core.SparseParityCheck):

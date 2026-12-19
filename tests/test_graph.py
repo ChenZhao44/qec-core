@@ -10,11 +10,17 @@ from qec_core import CSSCode, CyclicParityCheck, SparseParityCheck
 
 
 class _SubSparse(SparseParityCheck):
-    pass
+    meta: dict[str, list[int]]
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.tag = "init-ran"
 
 
 class _SubCyclic(CyclicParityCheck):
-    pass
+    meta: dict[str, list[int]]
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.tag = "cyclic-init-ran"
 
 
 def _steane_h() -> np.ndarray:
@@ -161,20 +167,43 @@ def test_subclass_preservation_equality_pickle_and_deepcopy() -> None:
     sub = s1.induced_subgraph([0, 1], [0, 3, 4])
     for obj in (s1, s2, s3, s4, sub):
         assert type(obj) is _SubSparse
+        assert obj.tag == "init-ran"
     assert s1 == s2 == s3 == s4
 
-    # Pickle and deepcopy preserve type and value.
-    assert type(pickle.loads(pickle.dumps(s1))) is _SubSparse
-    assert pickle.loads(pickle.dumps(s1)) == s1
-    assert copy.deepcopy(s1) == s1
-    assert type(copy.deepcopy(s1)) is _SubSparse
+    # Pickle and deepcopy preserve type, value, and instance __dict__.
+    s1.meta = {"nested": [1, 2]}
+    s_unpickled = pickle.loads(pickle.dumps(s1))
+    s_copied = copy.deepcopy(s1)
+    assert type(s_unpickled) is _SubSparse
+    assert s_unpickled == s1
+    assert s_unpickled.meta == {"nested": [1, 2]}
+    assert type(s_copied) is _SubSparse
+    assert s_copied == s1
+    assert s_copied.meta == {"nested": [1, 2]}
+    s_copied.meta["nested"].append(3)
+    assert s1.meta == {"nested": [1, 2]}
 
     c1 = _SubCyclic.from_matrix(CyclicParityCheck([[[0, 1]]], 5).to_scipy(), lift=5)
     assert type(c1) is _SubCyclic
-    assert type(pickle.loads(pickle.dumps(c1))) is _SubCyclic
-    assert pickle.loads(pickle.dumps(c1)) == c1
-    assert copy.deepcopy(c1) == c1
+    assert c1.tag == "cyclic-init-ran"
+    c1.meta = {"nested": [10]}
+    c_unpickled = pickle.loads(pickle.dumps(c1))
+    c_copied = copy.deepcopy(c1)
+    assert type(c_unpickled) is _SubCyclic
+    assert c_unpickled == c1
+    assert c_unpickled.meta == {"nested": [10]}
+    assert type(c_copied) is _SubCyclic
+    assert c_copied == c1
+    assert c_copied.meta == {"nested": [10]}
+    c_copied.meta["nested"].append(20)
+    assert c1.meta == {"nested": [10]}
     assert c1 != s1
+
+    # Both classes are unhashable when equality is value-based.
+    with pytest.raises(TypeError):
+        hash(s1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        hash(c1)  # type: ignore[arg-type]
 
 
 def test_strict_validation_rejects_floats_strings_bools_negatives_and_huge_dims() -> None:
@@ -227,6 +256,19 @@ def test_strict_validation_rejects_floats_strings_bools_negatives_and_huge_dims(
         SparseParityCheck.from_csr(1, 2, [-1, 0], [])
     with pytest.raises(ValueError):
         g.girth(max_girth=-1)
+
+    # B1 regression: acyclic forest with max_girth=2**64-1 must return None.
+    tree = SparseParityCheck.from_check_to_vars(5, [[0, 1, 2], [2, 3], [3, 4]])
+    assert tree.girth() is None
+    assert tree.girth(max_girth=2**64 - 1) is None
+    assert tree.girth(max_girth=int(np.iinfo(np.uint64).max)) is None
+    assert tree.girth(max_girth=2**64 - 2) is None
+
+    # Out-of-range shifts map to ValueError (not OverflowError).
+    with pytest.raises(ValueError, match="i64 range"):
+        CyclicParityCheck([[[2**63]]], 3)
+    with pytest.raises(ValueError, match="i64 range"):
+        CyclicParityCheck([[[-(2**64)]]], 3)
 
     # Out-of-range positive indices & invalid cyclic inputs.
     with pytest.raises(IndexError):

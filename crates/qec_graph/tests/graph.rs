@@ -280,4 +280,13 @@ fn skewed_four_cycles_uses_linear_side_and_bounded_girth_works() {
     assert_eq!(girth_bounded(&c8, Some(7)), None);
     assert_eq!(girth_bounded(&c8, Some(8)), Some(8));
     assert_eq!(girth_bounded(&c8, Some(10)), Some(8));
+    assert_eq!(girth_bounded(&c8, Some(usize::MAX)), Some(8));
+
+    // Acyclic forest with >= 4 edges: girth_bounded(..., Some(usize::MAX)) must still return None.
+    let forest =
+        SparseParityCheck::from_check_to_vars(5, vec![vec![0, 1, 2], vec![2, 3], vec![3, 4]])
+            .unwrap();
+    assert_eq!(girth(&forest), None);
+    assert_eq!(girth_bounded(&forest, Some(usize::MAX)), None);
+    assert_eq!(girth_bounded(&forest, Some(usize::MAX - 1)), None);
 }

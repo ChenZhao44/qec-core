@@ -22,8 +22,13 @@ type DegreeDistribution = (BTreeMap<usize, usize>, BTreeMap<usize, usize>);
 type SparseReduce<'py> = (
     Bound<'py, PyType>,
     (usize, usize, PyArray1I64<'py>, PyArray1I64<'py>),
+    Option<Py<PyAny>>,
 );
-type CyclicReduce<'py> = (Bound<'py, PyType>, (Vec<Vec<Vec<i64>>>, usize));
+type CyclicReduce<'py> = (
+    Bound<'py, PyType>,
+    (Vec<Vec<Vec<i64>>>, usize),
+    Option<Py<PyAny>>,
+);
 
 fn gf2_err_to_py(err: Gf2Error) -> PyErr {
     PyValueError::new_err(err.to_string())
@@ -80,7 +85,26 @@ fn extract_i64_strict(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i64> {
             "{name} must be an integer, not bool"
         )));
     }
-    obj.extract::<i64>()
+    obj.extract::<i64>().map_err(|err| {
+        if err.is_instance_of::<PyOverflowError>(obj.py()) {
+            PyValueError::new_err(format!("{name} out of i64 range"))
+        } else {
+            err
+        }
+    })
+}
+
+fn instance_dict_state(obj: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+    match obj.getattr("__dict__") {
+        Ok(dict) => {
+            if dict.is_truthy()? {
+                Ok(Some(dict.unbind()))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 fn try_alloc_usize_vec(len: usize) -> PyResult<Vec<usize>> {
@@ -245,7 +269,7 @@ fn instantiate_sparse_cls(
     )?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("_inner", raw)?;
-    Ok(cls.call_method("__new__", (cls,), Some(&kwargs))?.unbind())
+    Ok(cls.call((), Some(&kwargs))?.unbind())
 }
 
 fn bitmat_from_py(a: &PyReadonlyArray2<'_, u8>) -> BitMat {
@@ -662,6 +686,7 @@ impl PySparseParityCheck {
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<SparseReduce<'py>> {
+        let state = instance_dict_state(slf.as_any())?;
         let borrowed = slf.borrow();
         let inner = borrowed.inner.as_ref();
         Ok((
@@ -672,6 +697,7 @@ impl PySparseParityCheck {
                 slice_to_i64_array(py, inner.check_offsets()),
                 slice_to_i64_array(py, inner.check_vars()),
             ),
+            state,
         ))
     }
 
@@ -859,12 +885,14 @@ impl PyCyclicParityCheck {
         })
     }
 
-    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> CyclicReduce<'py> {
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<CyclicReduce<'py>> {
+        let state = instance_dict_state(slf.as_any())?;
         let borrowed = slf.borrow();
-        (
+        Ok((
             slf.get_type(),
             (borrowed.inner.base_blocks(), borrowed.inner.lift()),
-        )
+            state,
+        ))
     }
 
     fn __repr__(&self) -> String {

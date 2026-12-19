@@ -147,18 +147,10 @@ pub fn induced_subgraph(
     SparseParityCheck::from_check_to_vars(variables.len(), check_to_vars)
 }
 
-/// Exact number of 4-cycles (`c1 - v1 - c2 - v2 - c1`) in the Tanner graph.
-pub fn count_four_cycles(graph: &impl TannerGraph) -> u128 {
-    let m = graph.num_checks();
-    let n = graph.num_variables();
-    if m < 2 || n < 2 {
-        return 0;
-    }
-    // Iterating check pairs (c1, c2) visits every pair of checks sharing a variable:
-    // total work is O(sum_v d_v^2) = v_work.
-    // Iterating variable pairs (v1, v2) visits every pair of variables sharing a check:
-    // total work is O(sum_c d_c^2) = c_work.
-    // Pick the side with smaller work.
+/// Determine whether iterating check pairs (`O(sum_v d_v^2)`) is cheaper than
+/// iterating variable pairs (`O(sum_c d_c^2)`).
+#[inline]
+fn count_four_cycles_uses_check_pairs(graph: &impl TannerGraph) -> bool {
     let c_work: u128 = graph
         .check_offsets()
         .windows(2)
@@ -175,9 +167,19 @@ pub fn count_four_cycles(graph: &impl TannerGraph) -> u128 {
             d * d
         })
         .sum();
+    v_work <= c_work
+}
+
+/// Exact number of 4-cycles (`c1 - v1 - c2 - v2 - c1`) in the Tanner graph.
+pub fn count_four_cycles(graph: &impl TannerGraph) -> u128 {
+    let m = graph.num_checks();
+    let n = graph.num_variables();
+    if m < 2 || n < 2 {
+        return 0;
+    }
 
     let mut total: u128 = 0;
-    if v_work <= c_work {
+    if count_four_cycles_uses_check_pairs(graph) {
         // For each check c1, accumulate shared variable count with c2 > c1.
         let mut counts = vec![0usize; m];
         let mut touched = Vec::new();
@@ -264,7 +266,7 @@ pub fn girth_bounded_cancellable<E>(
     }
     let limit = match max_girth {
         Some(limit) if limit < 4 => return Ok(None),
-        Some(limit) => limit,
+        Some(limit) => limit.min(usize::MAX - 1),
         None => usize::MAX - 1,
     };
 
@@ -357,4 +359,20 @@ pub fn girth_bounded_cancellable<E>(
     }
 
     Ok((best <= limit).then_some(best))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_cycles_picks_cheaper_side() {
+        let n = 1000usize;
+        let wide =
+            SparseParityCheck::from_check_to_vars(n, vec![(0..n).collect(), (0..n).collect()])
+                .unwrap();
+        let tall = SparseParityCheck::from_check_to_vars(2, vec![vec![0, 1]; n]).unwrap();
+        assert!(count_four_cycles_uses_check_pairs(&wide));
+        assert!(!count_four_cycles_uses_check_pairs(&tall));
+    }
 }
