@@ -98,12 +98,12 @@ def _csr_from_triples(
     if ix.size > 0 and (int(ix.min()) < 0 or int(ix.max()) >= ncols):
         raise ValueError(f"{path}: {key}_indices out of bounds for {ncols} columns")
     if not allow_duplicates and ix.size > 1:
-        for r in range(nrows):
-            row_cols = ix[int(ip[r]) : int(ip[r + 1])]
-            if row_cols.size > 1:
-                sorted_cols = np.sort(row_cols)
-                if np.any(sorted_cols[1:] == sorted_cols[:-1]):
-                    raise ValueError(f"{path}: duplicate column index in {key} row {r}")
+        row_ids = np.repeat(np.arange(nrows, dtype=np.int64), np.diff(ip))
+        order = np.lexsort((ix, row_ids))
+        r_sorted = row_ids[order]
+        c_sorted = ix[order]
+        if np.any((r_sorted[1:] == r_sorted[:-1]) & (c_sorted[1:] == c_sorted[:-1])):
+            raise ValueError(f"{path}: duplicate (row, col) index in {key} CSR triple")
     ones = np.ones(ix.shape[0], dtype=np.int64)
     mat = sp.csr_matrix((ones, ix, ip), shape=(nrows, ncols), dtype=np.int64)
     mat.sum_duplicates()
@@ -144,8 +144,9 @@ def load_npz(path: str | Path, *, allow_duplicates: bool = False) -> dict[str, s
     """Load ``Hx``/``Hz`` (and optional ``Lx``/``Lz``) from a ``.npz`` archive.
 
     Supports both compressed CSR triples (``Hx_indptr``/``Hx_indices``/``Hx_shape``)
-    and dense arrays (``Hx``/``Hz`` or lowercase ``hx``/``hz``). Duplicate CSR indices
-    raise ``ValueError`` unless ``allow_duplicates=True``.
+    and dense arrays (``Hx``/``Hz`` or lowercase ``hx``/``hz``). When both CSR triples
+    and a dense array exist for the same key, CSR triples take precedence. Duplicate CSR
+    indices raise ``ValueError`` unless ``allow_duplicates=True``.
     """
     p = Path(path)
     out: dict[str, sp.csr_matrix] = {}
@@ -279,6 +280,10 @@ def read_mtx(path: str | Path, *, allow_duplicates: bool = False) -> sp.csr_matr
         if not (0 <= r < nrows and 0 <= c < ncols):
             raise ValueError(
                 f"{p}: coordinate ({r + 1}, {c + 1}) out of bounds for {nrows}x{ncols}"
+            )
+        if skew_symmetric and r == c:
+            raise ValueError(
+                f"{p}: skew-symmetric MatrixMarket matrix cannot contain diagonal entry ({r + 1}, {c + 1})"
             )
         if not allow_duplicates and (r, c) in seen:
             raise ValueError(f"{p}: duplicate coordinate ({r + 1}, {c + 1})")

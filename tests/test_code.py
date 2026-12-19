@@ -184,6 +184,17 @@ def test_css_code_supplied_logicals_edge_cases_and_from_any(
     io.write_mtx(tmp_path / "code[1]_Hz.mtx", hz)
     assert CSSCode.from_file(glob_stem).fingerprint() == c_both.fingerprint()
 
+    # B2 regression: bare stems without separator (<stem>X.mtx, <stem>Hx.alist, Q<sector>40.mtx).
+    io.write_mtx(tmp_path / "tryX.mtx", hx)
+    io.write_mtx(tmp_path / "tryZ.mtx", hz)
+    assert CSSCode.from_file(tmp_path / "try").fingerprint() == c_both.fingerprint()
+    io.write_alist(tmp_path / "stHx.alist", hx)
+    io.write_alist(tmp_path / "stHz.alist", hz)
+    assert CSSCode.from_file(tmp_path / "st").fingerprint() == c_both.fingerprint()
+    io.write_mtx(tmp_path / "QX40.mtx", hx)
+    io.write_mtx(tmp_path / "QZ40.mtx", hz)
+    assert CSSCode.from_file(tmp_path / "Q").fingerprint() == c_both.fingerprint()
+
     # from_any variants.
     assert CSSCode.from_any(c_both) is c_both
     assert CSSCode.from_any((hx, hz)).fingerprint() == c_both.fingerprint()

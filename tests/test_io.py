@@ -115,6 +115,14 @@ def test_mtx_coordinate_array_symmetric_skew_and_errors(tmp_path: Path) -> None:
     expected_skew = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], dtype=np.uint8)
     assert np.array_equal(io.read_mtx(p_skew).toarray(), expected_skew)
 
+    # Skew-symmetric coordinate format forbids diagonal entries (N15).
+    p_skew_diag = tmp_path / "skew_diag.mtx"
+    p_skew_diag.write_text(
+        "%%MatrixMarket matrix coordinate integer skew-symmetric\n3 3 1\n1 1 1\n"
+    )
+    with pytest.raises(ValueError):
+        io.read_mtx(p_skew_diag)
+
     # Dense array format (column-major) with exact real values.
     p_arr = tmp_path / "arr.mtx"
     p_arr.write_text(

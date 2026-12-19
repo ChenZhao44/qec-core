@@ -381,11 +381,15 @@ class CSSCode:
                 validate=validate,
                 require_dual_logicals=require_dual_logicals,
             )
-        cand = (
-            sorted(p.iterdir()) if p.is_dir() else sorted(p.parent.glob(glob.escape(p.name) + "*"))
-        )
-        hx_files = [c for c in cand if _looks_like_sector(c.name, "x")]
-        hz_files = [c for c in cand if _looks_like_sector(c.name, "z")]
+        if p.is_dir():
+            cand = sorted(p.iterdir())
+            hx_files = [c for c in cand if _looks_like_sector(c.name, "x")]
+            hz_files = [c for c in cand if _looks_like_sector(c.name, "z")]
+        else:
+            cand = sorted(p.parent.glob(glob.escape(p.name) + "*"))
+            prefix_len = len(p.name)
+            hx_files = [c for c in cand if _looks_like_stem_suffix(c.name[prefix_len:], "x")]
+            hz_files = [c for c in cand if _looks_like_stem_suffix(c.name[prefix_len:], "z")]
         if len(hx_files) == 1 and len(hz_files) == 1:
             return cls(
                 qio.read_matrix(hx_files[0]),
@@ -468,6 +472,16 @@ def _looks_like_sector(fname: str, sector: str) -> bool:
     return bool(
         re.fullmatch(rf"(?:.*[_\-.])?h?{sector}", stem) or re.fullmatch(rf"h{sector}[_\-.].*", stem)
     )
+
+
+def _looks_like_stem_suffix(rem: str, sector: str) -> bool:
+    r = rem.lower()
+    if not r.endswith((".mtx", ".alist", ".npy", ".txt")):
+        return False
+    body = r.rsplit(".", 1)[0]
+    if re.fullmatch(r"[_\-.]?l[xz](?:[_\-.0-9].*)?", body):
+        return False
+    return bool(re.fullmatch(rf"[_\-.]?h?{sector}(?:[_\-.0-9].*)?", body))
 
 
 class StabilizerCode:
