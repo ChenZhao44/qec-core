@@ -546,7 +546,7 @@ impl BitMat {
                 self.ncols, other.ncols
             )));
         }
-        let mut out = BitMat::zeros(self.nrows, other.nrows);
+        let mut out = BitMat::try_zeros(self.nrows, other.nrows)?;
         for i in 0..self.nrows {
             let a = self.row(i);
             for j in 0..other.nrows {
@@ -566,7 +566,7 @@ impl BitMat {
                 self.nrows, self.ncols, other.nrows, other.ncols
             )));
         }
-        let mut out = BitMat::zeros(self.nrows, other.ncols);
+        let mut out = BitMat::try_zeros(self.nrows, other.ncols)?;
         for i in 0..self.nrows {
             let a = self.row(i);
             let dst = out.row_mut(i);
@@ -641,8 +641,8 @@ impl BitMat {
             )));
         }
         let n = self.ncols / 2;
-        let mut x = BitMat::zeros(self.nrows, n);
-        let mut z = BitMat::zeros(self.nrows, n);
+        let mut x = BitMat::try_zeros(self.nrows, n)?;
+        let mut z = BitMat::try_zeros(self.nrows, n)?;
         if self.nrows == 0 || n == 0 {
             return Ok((x, z));
         }
@@ -672,14 +672,14 @@ impl BitMat {
     }
 
     /// Concatenate `(X, Z)` each of shape `(r, n)` horizontally into `[X | Z]` of shape `(r, 2n)`.
-    fn merge_symplectic_halves(x: &BitMat, z: &BitMat) -> BitMat {
+    fn merge_symplectic_halves(x: &BitMat, z: &BitMat) -> Result<BitMat, Gf2Error> {
         debug_assert_eq!(x.nrows, z.nrows);
         debug_assert_eq!(x.ncols, z.ncols);
         let nrows = x.nrows;
         let n = x.ncols;
-        let mut out = BitMat::zeros(nrows, n * 2);
+        let mut out = BitMat::try_zeros(nrows, n * 2)?;
         if nrows == 0 || n == 0 {
-            return out;
+            return Ok(out);
         }
         let hw = x.words;
         let shift_w = n / WORD_BITS;
@@ -702,7 +702,7 @@ impl BitMat {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Binary symplectic inner product matrix between rows of `self` `(r_u, 2n)` and `other` `(r_v, 2n)`:
@@ -716,7 +716,7 @@ impl BitMat {
         }
         let (ux, uz) = self.split_symplectic_halves()?;
         let (vx, vz) = other.split_symplectic_halves()?;
-        let mut out = BitMat::zeros(self.nrows, other.nrows);
+        let mut out = BitMat::try_zeros(self.nrows, other.nrows)?;
         if self.nrows == 0 || other.nrows == 0 || ux.ncols == 0 {
             return Ok(out);
         }
@@ -746,12 +746,15 @@ impl BitMat {
         }
         let k = m / 2;
         if k == 0 {
-            return Ok((BitMat::zeros(0, self.ncols), BitMat::zeros(0, self.ncols)));
+            return Ok((
+                BitMat::try_zeros(0, self.ncols)?,
+                BitMat::try_zeros(0, self.ncols)?,
+            ));
         }
-        let mut lx_a = BitMat::zeros(k, n);
-        let mut lx_b = BitMat::zeros(k, n);
-        let mut lz_a = BitMat::zeros(k, n);
-        let mut lz_b = BitMat::zeros(k, n);
+        let mut lx_a = BitMat::try_zeros(k, n)?;
+        let mut lx_b = BitMat::try_zeros(k, n)?;
+        let mut lz_a = BitMat::try_zeros(k, n)?;
+        let mut lz_b = BitMat::try_zeros(k, n)?;
         let mut pool: Vec<usize> = (0..m).collect();
         for pair in 0..k {
             let x = pool.remove(0);
@@ -784,8 +787,8 @@ impl BitMat {
             }
         }
         Ok((
-            Self::merge_symplectic_halves(&lx_a, &lx_b),
-            Self::merge_symplectic_halves(&lz_a, &lz_b),
+            Self::merge_symplectic_halves(&lx_a, &lx_b)?,
+            Self::merge_symplectic_halves(&lz_a, &lz_b)?,
         ))
     }
 

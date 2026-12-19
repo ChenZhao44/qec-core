@@ -571,3 +571,25 @@ def test_eval_error_dense_high_degree_no_uint8_overflow_and_sparse_parity() -> N
     syn_s, obs_s = pb.eval_error(e_sparse)
     assert tuple(np.flatnonzero(syn_s).tolist()) == pb.syndrome(sup)
     assert tuple(np.flatnonzero(obs_s).tolist()) == pb.observable_flips(sup)
+
+    # Mid-weight error (weight 500 on 10_000 mechanisms) matches support-based syndrome.
+    rng = np.random.default_rng(321)
+    big_dets = [rng.choice(120, size=3, replace=False).tolist() for _ in range(10_000)]
+    big_obs = [[0] if j % 7 == 0 else [] for j in range(10_000)]
+    pb_big = DEMProblem(big_dets, big_obs, 120, 1)
+    mid_sup = rng.choice(10_000, size=500, replace=False).tolist()
+    e_mid = np.zeros(10_000, dtype=np.uint8)
+    e_mid[mid_sup] = 1
+    syn_m, obs_m = pb_big.eval_error(e_mid)
+    assert tuple(np.flatnonzero(syn_m).tolist()) == pb_big.syndrome(mid_sup)
+    assert tuple(np.flatnonzero(obs_m).tolist()) == pb_big.observable_flips(mid_sup)
+
+    # MOD-1 regression: out-of-bounds CSR passed to DEMProblem.from_matrices raises ValueError.
+    bad_h = sp.csr_matrix(
+        (np.array([1], dtype=np.uint8), np.array([100], dtype=np.int32), np.array([0, 1, 1])),
+        shape=(2, 3),
+    )
+    bad_h.has_canonical_format = True
+    bad_h.has_sorted_indices = True
+    with pytest.raises(ValueError):
+        DEMProblem.from_matrices(bad_h, sp.csr_matrix((1, 3), dtype=np.uint8))

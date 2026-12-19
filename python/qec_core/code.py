@@ -129,59 +129,56 @@ class CSSCode:
         self._k: int | None = None
         self._fp: str | None = None
 
+        # Validate supplied logical bases. When both canonical duals are provided,
+        # Lx @ Hz^T == 0, Lz @ Hx^T == 0, kx == kz == k, and Lx @ Lz^T == I_k
+        # algebraically implies full quotient rank k for both Lx and Lz without
+        # running two extra RREFs; fall back on any failure to preserve exact error order.
+        dual_verified = False
+        lz_commutes: bool | None = None
         if self._lx is not None:
-            _, nlx = _shape2(self._lx)
+            kx, nlx = _shape2(self._lx)
             if nlx != self.n:
                 raise ValueError(f"Lx width {nlx} does not match code length n={self.n}")
-        if self._lz is not None:
-            _, nlz = _shape2(self._lz)
-            if nlz != self.n:
-                raise ValueError(f"Lz width {nlz} does not match code length n={self.n}")
-
-        # Fast path when both canonical dual logicals are supplied:
-        # Lx @ Hz^T == 0, Lz @ Hx^T == 0, kx == kz == k, and Lx @ Lz^T == I_k
-        # algebraically implies both Lx and Lz have full quotient rank k.
-        dual_verified = False
-        if validate and require_dual_logicals and self._lx is not None and self._lz is not None:
-            kx, _ = _shape2(self._lx)
-            kz, _ = _shape2(self._lz)
-            if not _is_zero_mod2_product(self._lx, self._hz):
-                raise ValueError("Supplied Lx does not commute with Hz: Lx @ Hz.T != 0 (mod 2)")
-            if not _is_zero_mod2_product(self._lz, self._hx):
-                raise ValueError("Supplied Lz does not commute with Hx: Lz @ Hx.T != 0 (mod 2)")
-            expected_k = self.k
-            if (
-                kx == expected_k
-                and kz == expected_k
-                and _is_identity_mod2_product(self._lx, self._lz)
-            ):
-                dual_verified = True
-
-        if not dual_verified:
-            if self._lx is not None and validate:
-                kx, _ = _shape2(self._lx)
+            if validate:
                 if not _is_zero_mod2_product(self._lx, self._hz):
                     raise ValueError("Supplied Lx does not commute with Hz: Lx @ Hz.T != 0 (mod 2)")
                 expected_k = self.k
                 if (
+                    require_dual_logicals
+                    and self._lz is not None
+                    and kx == expected_k
+                    and _shape2(self._lz) == (expected_k, self.n)
+                ):
+                    lz_commutes = _is_zero_mod2_product(self._lz, self._hx)
+                    if lz_commutes and _is_identity_mod2_product(self._lx, self._lz):
+                        dual_verified = True
+                if not dual_verified and (
                     kx != expected_k
                     or _quotient_rank(self._lx, self._hx, stab_rank=self.rank_x) != expected_k
                 ):
                     raise ValueError(
                         f"Supplied Lx is not a full basis of ker(Hz)/rowspace(Hx) (k={expected_k})"
                     )
-            if self._lz is not None and validate:
-                kz, _ = _shape2(self._lz)
-                if not _is_zero_mod2_product(self._lz, self._hx):
-                    raise ValueError("Supplied Lz does not commute with Hx: Lz @ Hx.T != 0 (mod 2)")
-                expected_k = self.k
-                if (
-                    kz != expected_k
-                    or _quotient_rank(self._lz, self._hz, stab_rank=self.rank_z) != expected_k
-                ):
-                    raise ValueError(
-                        f"Supplied Lz is not a full basis of ker(Hx)/rowspace(Hz) (k={expected_k})"
-                    )
+        if not dual_verified:
+            if self._lz is not None:
+                kz, nlz = _shape2(self._lz)
+                if nlz != self.n:
+                    raise ValueError(f"Lz width {nlz} does not match code length n={self.n}")
+                if validate:
+                    if lz_commutes is None:
+                        lz_commutes = _is_zero_mod2_product(self._lz, self._hx)
+                    if not lz_commutes:
+                        raise ValueError(
+                            "Supplied Lz does not commute with Hx: Lz @ Hx.T != 0 (mod 2)"
+                        )
+                    expected_k = self.k
+                    if (
+                        kz != expected_k
+                        or _quotient_rank(self._lz, self._hz, stab_rank=self.rank_z) != expected_k
+                    ):
+                        raise ValueError(
+                            f"Supplied Lz is not a full basis of ker(Hx)/rowspace(Hz) (k={expected_k})"
+                        )
             if self._lx is not None and self._lz is not None:
                 kx, _ = _shape2(self._lx)
                 kz, _ = _shape2(self._lz)

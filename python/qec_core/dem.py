@@ -622,7 +622,7 @@ class DEMProblem:
                 np.zeros(self._num_detectors, dtype=np.uint8),
                 np.zeros(self._num_observables, dtype=np.uint8),
             )
-        if nz.size <= 256 or nz.size * 16 < self.num_mechanisms:
+        if nz.size <= 256:
             syn = np.zeros(self._num_detectors, dtype=np.uint8)
             obs = np.zeros(self._num_observables, dtype=np.uint8)
             col_dets = self._col_dets

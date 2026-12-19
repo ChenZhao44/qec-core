@@ -441,6 +441,37 @@ def test_stage3_csr_rank_matmul_1d_reduce_and_canonical_csr_fast_path(
     csr_twos.data[:] = 2
     assert gf2.as_binary_csr(csr_twos).nnz == 0
 
+    # MOD-1 regression: malformed CSR with out-of-bounds or negative indices, or stale
+    # has_canonical_format after manual index mutation, must never bypass validation.
+    bad_oob = sp.csr_matrix(
+        (np.array([1], dtype=np.uint8), np.array([10], dtype=np.int32), np.array([0, 1, 1])),
+        shape=(2, 3),
+    )
+    bad_oob.has_canonical_format = True
+    bad_oob.has_sorted_indices = True
+    with pytest.raises(ValueError):
+        gf2.as_binary_csr(bad_oob)
+    with pytest.raises(ValueError):
+        gf2.as_binary_dense(bad_oob)
+
+    bad_neg = sp.csr_matrix(
+        (np.array([1], dtype=np.uint8), np.array([-1], dtype=np.int32), np.array([0, 1, 1])),
+        shape=(2, 3),
+    )
+    bad_neg.has_canonical_format = True
+    bad_neg.has_sorted_indices = True
+    with pytest.raises(ValueError):
+        gf2.as_binary_csr(bad_neg)
+    with pytest.raises(ValueError):
+        gf2.as_binary_dense(bad_neg)
+
+    stale_dup = sp.csr_matrix(np.array([[1, 1, 0], [0, 1, 0]], dtype=np.uint8))
+    stale_dup.sort_indices()
+    stale_dup.has_canonical_format = True
+    stale_dup.indices[1] = 0  # manually introduce duplicate in row 0 with stale flag
+    cleaned_dup = gf2.as_binary_csr(stale_dup)
+    assert np.array_equal(cleaned_dup.toarray(), np.array([[0, 0, 0], [0, 1, 0]], dtype=np.uint8))
+
     # Sparse rank matches dense rank and rejects oversized/malformed inputs.
     assert gf2.rank(csr) == gf2.rank(a)
     assert core.gf2_rank_csr(12, 70, csr.indptr, csr.indices) == gf2.rank(a)

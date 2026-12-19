@@ -149,9 +149,22 @@ def symplectic_weights(u_mat: Any) -> NDArray[np.intp]:
     return np.count_nonzero(arr[:, :n] | arr[:, n:], axis=1).astype(np.intp)
 
 
+_CHAR_TO_XZ_BOTH_CASES: dict[str, tuple[int, int]] = {
+    "I": (0, 0),
+    "i": (0, 0),
+    "_": (0, 0),
+    "X": (1, 0),
+    "x": (1, 0),
+    "Z": (0, 1),
+    "z": (0, 1),
+    "Y": (1, 1),
+    "y": (1, 1),
+}
+
+
 def _raise_invalid_pauli_char(s: str, row: int | None = None) -> None:
     for i, ch in enumerate(s):
-        if ch.upper() not in _CHAR_TO_XZ:
+        if ch not in _CHAR_TO_XZ_BOTH_CASES:
             if row is None:
                 raise ValueError(f"Invalid Pauli character {ch!r} at index {i}")
             raise ValueError(f"Invalid Pauli character {ch!r} at row {row}, index {i}")
@@ -163,8 +176,8 @@ def pauli_to_symplectic(paulis: str | Sequence[str], *, n: int | None = None) ->
     - Single string ``"XZZXI"`` -> 1D ``uint8`` array of length ``2n``.
     - Sequence of strings -> 2D ``uint8`` array of shape ``(r, 2n)``.
 
-    Accepts ``I``, ``X``, ``Y``, ``Z``, and ``_`` (alias for ``I``), case-insensitively,
-    stripping surrounding whitespace.
+    Accepts ASCII ``I``, ``X``, ``Y``, ``Z``, and ``_`` (alias for ``I``),
+    case-insensitively, stripping surrounding whitespace.
     """
     if isinstance(paulis, str):
         s = paulis.strip()
@@ -173,6 +186,15 @@ def pauli_to_symplectic(paulis: str | Sequence[str], *, n: int | None = None) ->
         width = len(s)
         if width == 0:
             return np.zeros(0, dtype=np.uint8)
+        if width < 32:
+            out = np.zeros(2 * width, dtype=np.uint8)
+            for i, ch in enumerate(s):
+                xz = _CHAR_TO_XZ_BOTH_CASES.get(ch)
+                if xz is None:
+                    raise ValueError(f"Invalid Pauli character {ch!r} at index {i}")
+                out[i] = xz[0]
+                out[width + i] = xz[1]
+            return out
         try:
             raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
         except UnicodeEncodeError:

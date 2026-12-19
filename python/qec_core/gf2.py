@@ -164,19 +164,47 @@ def as_binary_csr(mat: Any) -> sp.csr_matrix:
             and mat.dtype == np.uint8
             and mat.has_canonical_format
             and mat.has_sorted_indices
-            and mat.data.shape[0] == mat.nnz
-            and mat.indices.shape[0] == mat.nnz
         ):
-            if mat.nnz == 0:
-                out = sp.csr_matrix(mat.shape, dtype=np.uint8)
-                out.has_sorted_indices = True
-                out.has_canonical_format = True
-                return out
-            if bool(np.all(mat.data == 1)):
-                out = mat.copy()
-                out.has_sorted_indices = True
-                out.has_canonical_format = True
-                return out
+            shape = mat.shape
+            assert shape is not None and len(shape) == 2
+            nrows, ncols = int(shape[0]), int(shape[1])
+            indptr = mat.indptr
+            indices = mat.indices
+            data = mat.data
+            if (
+                indptr.ndim == 1
+                and indptr.shape[0] == nrows + 1
+                and np.issubdtype(indptr.dtype, np.integer)
+                and np.issubdtype(indices.dtype, np.integer)
+                and int(indptr[0]) == 0
+                and bool(np.all(indptr[1:] >= indptr[:-1]))
+            ):
+                nnz = int(indptr[-1])
+                if data.shape[0] == nnz and indices.shape[0] == nnz:
+                    if nnz == 0:
+                        out = sp.csr_matrix((nrows, ncols), dtype=np.uint8)
+                        out.has_sorted_indices = True
+                        out.has_canonical_format = True
+                        return out
+                    if (
+                        int(indices.min()) >= 0
+                        and int(indices.max()) < ncols
+                        and bool(np.all(data == 1))
+                    ):
+                        strict_rows = True
+                        if nnz > 1:
+                            # Re-verify strict ascending order per row so stale
+                            # has_canonical_format flags after manual mutation cannot pass.
+                            non_inc = indices[1:] <= indices[:-1]
+                            if bool(np.any(non_inc)):
+                                is_row_start = np.zeros(nnz + 1, dtype=bool)
+                                is_row_start[indptr[1:-1]] = True
+                                strict_rows = not bool(np.any(non_inc & ~is_row_start[1:nnz]))
+                        if strict_rows:
+                            out = mat.copy()
+                            out.has_sorted_indices = True
+                            out.has_canonical_format = True
+                            return out
         coo = mat.tocoo(copy=True)
         if coo.ndim != 2:
             raise ValueError(f"Expected 2D matrix, got shape {coo.shape}")

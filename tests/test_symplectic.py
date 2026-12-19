@@ -127,6 +127,12 @@ def test_symplectic_rust_and_python_bit_identical_across_word_boundaries(
         symplectic.pauli_to_symplectic("XΩZ")
     with pytest.raises(ValueError, match="row 1, index 1"):
         symplectic.pauli_to_symplectic(["IX", "XΩ"])
+    # MINOR-1 regression: Turkish dotless 'ı' (U+0131, upper-cases to 'I') must raise ValueError.
+    for bad_dotless in ("ı", "ı" * 40, "X" * 35 + "ı"):
+        with pytest.raises(ValueError, match="Invalid Pauli character"):
+            symplectic.pauli_to_symplectic(bad_dotless)
+    with pytest.raises(ValueError, match="row 1, index 0"):
+        symplectic.pauli_to_symplectic(["X", "ı"])
 
     for n in (1, 63, 64, 65, 130):
         u = rng.integers(0, 2, size=(11, 2 * n), dtype=np.uint8)

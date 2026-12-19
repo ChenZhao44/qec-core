@@ -586,13 +586,21 @@ fn symplectic_product_and_gram_schmidt_cross_word_boundaries() {
         Err(Gf2Error::Value(_))
     ));
 
-    // Empty cases.
-    let (lx0, lz0) = BitMat::zeros(0, 128).symplectic_gram_schmidt().unwrap();
-    assert_eq!((lx0.nrows(), lx0.ncols()), (0, 128));
-    assert_eq!((lz0.nrows(), lz0.ncols()), (0, 128));
+    // Empty cases (including n = 0).
+    for cols in [0usize, 128] {
+        let (lx0, lz0) = BitMat::zeros(0, cols).symplectic_gram_schmidt().unwrap();
+        assert_eq!((lx0.nrows(), lx0.ncols()), (0, cols));
+        assert_eq!((lz0.nrows(), lz0.ncols()), (0, cols));
+        assert_eq!(
+            BitMat::zeros(2, cols)
+                .symplectic_product(&BitMat::zeros(3, cols))
+                .unwrap(),
+            BitMat::zeros(2, 3)
+        );
+    }
 
-    // Cross 64-bit boundaries: n = 1, 63, 64, 65, 129.
-    for n in [1usize, 63, 64, 65, 129] {
+    // Cross 64-bit boundaries: n = 1, 63, 64, 65, 128, 129.
+    for n in [1usize, 63, 64, 65, 128, 129] {
         let k = n.min(8);
         let mut q = BitMat::zeros(2 * k, 2 * n);
         // Build canonical basis on the first k qubits (including bits near word boundaries)
