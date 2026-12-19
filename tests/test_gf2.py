@@ -403,8 +403,9 @@ def test_core_gf2_css_logicals_csr_validation() -> None:
             core.gf2_css_logicals_csr(u64_max, ncols, [], [], 0, [0], [])
         with pytest.raises(ValueError):
             core.gf2_css_logicals_csr(0, ncols, [0], [], u64_max, [], [])
-    # MINOR-2 regression: huge scalar ncols must raise MemoryError cleanly, never abort/panic.
-    for huge_n in (1 << 25, 1 << 45, 1 << 62, u64_max):
+    # MINOR-2 / MINOR-A regression: huge ncols or TiB-scale sparse inputs must raise
+    # MemoryError cleanly (never abort/SIGKILL on overcommitting platforms).
+    for huge_n in (1 << 19, 1 << 22, 1 << 25, 1 << 45, 1 << 62, u64_max):
         with pytest.raises(MemoryError):
             core.gf2_css_logicals_csr(0, huge_n, [0], [], 0, [0], [])
     with pytest.raises(MemoryError):
@@ -415,3 +416,7 @@ def test_core_gf2_css_logicals_csr_validation() -> None:
     empty_huge = sp.csr_matrix((0, 1 << 45), dtype=np.uint8)
     with pytest.raises(MemoryError):
         gf2.css_logicals_csr(empty_huge, empty_huge)
+    # R2 MINOR-A repro: nrows_x + nrows_z >= ncols (k_lower == 0) with 1 TiB dense input.
+    empty_wide = sp.csr_matrix((1 << 21, 1 << 22), dtype=np.uint8)
+    with pytest.raises(MemoryError):
+        gf2.css_logicals_csr(empty_wide, empty_wide)

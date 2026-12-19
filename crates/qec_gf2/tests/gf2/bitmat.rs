@@ -401,7 +401,7 @@ fn bitmat_csr_round_trip_and_errors() {
         ));
     }
 
-    // Unreasonably huge ncols returns Gf2Error::Memory cleanly instead of aborting.
+    // Unreasonably huge ncols/inputs return Gf2Error::Memory cleanly instead of aborting/SIGKILL.
     let huge_n = usize::MAX / 4;
     let hx_huge = BitMat::try_from_csr(0, huge_n, &[0], &[]).unwrap();
     let hz_huge = BitMat::try_from_csr(0, huge_n, &[0], &[]).unwrap();
@@ -413,6 +413,29 @@ fn bitmat_csr_round_trip_and_errors() {
     let hz_max = BitMat::try_from_csr(0, usize::MAX, &[0], &[]).unwrap();
     assert!(matches!(
         BitMat::css_logicals(&hx_max, &hz_max),
+        Err(Gf2Error::Memory(_))
+    ));
+    // TiB-scale inputs inside macOS overcommit band (e.g. 1 x 2^45 or 2^21 x 2^22).
+    #[cfg(target_pointer_width = "64")]
+    assert!(matches!(
+        BitMat::try_zeros(1, 1usize << 45),
+        Err(Gf2Error::Memory(_))
+    ));
+    assert!(matches!(
+        BitMat::try_zeros(1 << 21, 1 << 22),
+        Err(Gf2Error::Memory(_))
+    ));
+    let zero_indptr = vec![0usize; (1 << 21) + 1];
+    assert!(matches!(
+        BitMat::css_logicals_from_csr(
+            1 << 21,
+            1 << 22,
+            &zero_indptr,
+            &[],
+            1 << 21,
+            &zero_indptr,
+            &[],
+        ),
         Err(Gf2Error::Memory(_))
     ));
 }

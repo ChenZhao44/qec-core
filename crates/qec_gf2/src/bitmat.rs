@@ -61,32 +61,59 @@ fn validate_csr_indptr(nrows: usize, indptr: &[usize], indices_len: usize) -> Re
     Ok(())
 }
 
+/// Maximum single-matrix byte size accepted by fallible [`BitMat::try_zeros`]
+/// (4 GiB). Prevents virtual-memory overcommitting platforms (such as macOS) from
+/// accepting multi-TiB allocations and triggering SIGKILL during zero-fill.
+const MAX_TRY_ZEROS_BYTES: u64 = 4u64 << 30;
+
+/// Maximum combined dense byte budget checked up front by
+/// [`BitMat::css_logicals`] and [`BitMat::css_logicals_from_csr`] (8 GiB).
+const MAX_CSS_LOGICALS_BYTES: u64 = 8u64 << 30;
+
 fn check_css_logicals_budget(nrows_x: usize, nrows_z: usize, ncols: usize) -> Result<(), Gf2Error> {
-    let words = bits::words_for(ncols);
-    let k_lower = ncols.saturating_sub(nrows_x).saturating_sub(nrows_z);
-    if k_lower == 0 {
-        return Ok(());
-    }
-    let min_words_one = k_lower.checked_mul(words).ok_or_else(|| {
-        Gf2Error::Memory(format!(
-            "css_logicals output dimensions (>= {k_lower} x {ncols}) exceed addressable memory"
-        ))
-    })?;
-    let min_words_both = min_words_one.checked_mul(2).ok_or_else(|| {
-        Gf2Error::Memory(format!(
-            "css_logicals output dimensions (>= {k_lower} x {ncols}) exceed addressable memory"
-        ))
-    })?;
-    let min_bytes_both = min_words_both
-        .checked_mul(std::mem::size_of::<Word>())
-        .filter(|&b| b <= isize::MAX as usize)
-        .ok_or_else(|| {
+    let words = bits::words_for(ncols) as u64;
+    let word_bytes = std::mem::size_of::<Word>() as u64;
+    let row_bytes = words
+        .checked_mul(word_bytes)
+        .ok_or_else(|| Gf2Error::Memory(format!("row width {ncols} exceeds addressable memory")))?;
+
+    let checked_mat_bytes = |rows: usize, label: &str| -> Result<u64, Gf2Error> {
+        let bytes = (rows as u64).checked_mul(row_bytes).ok_or_else(|| {
             Gf2Error::Memory(format!(
-                "css_logicals output dimensions (>= {k_lower} x {ncols}) exceed addressable memory"
+                "{label} dimensions ({rows} x {ncols}) exceed addressable memory"
             ))
         })?;
-    if (min_bytes_both as u64) >= (16u64 << 30) {
-        let _ = try_vec_with_capacity::<Word>(min_words_both, "css_logicals output")?;
+        if bytes > MAX_TRY_ZEROS_BYTES {
+            return Err(Gf2Error::Memory(format!(
+                "{label} ({rows} x {ncols}, {bytes} bytes) exceeds {MAX_TRY_ZEROS_BYTES}-byte limit"
+            )));
+        }
+        Ok(bytes)
+    };
+
+    let hx_bytes = checked_mat_bytes(nrows_x, "css_logicals Hx")?;
+    let hz_bytes = checked_mat_bytes(nrows_z, "css_logicals Hz")?;
+    let k_lower = ncols.saturating_sub(nrows_x).saturating_sub(nrows_z);
+    let out_one_bytes = checked_mat_bytes(k_lower, "css_logicals output")?;
+    let out_both_bytes = out_one_bytes
+        .checked_mul(2)
+        .ok_or_else(|| Gf2Error::Memory("css_logicals output exceeds memory budget".to_string()))?;
+    let scratch_per_col = (4 * std::mem::size_of::<usize>() + 2) as u64;
+    let scratch_bytes = (ncols as u64).checked_mul(scratch_per_col).ok_or_else(|| {
+        Gf2Error::Memory("css_logicals scratch exceeds memory budget".to_string())
+    })?;
+
+    // Cover Hx, Hz, working RREF copy Rz, lower-bound (Lx, Lz), and index scratch.
+    let total_bytes = hx_bytes
+        .checked_add(hz_bytes)
+        .and_then(|b| b.checked_add(hz_bytes))
+        .and_then(|b| b.checked_add(out_both_bytes))
+        .and_then(|b| b.checked_add(scratch_bytes))
+        .ok_or_else(|| Gf2Error::Memory("css_logicals total memory exceeds budget".to_string()))?;
+    if total_bytes > MAX_CSS_LOGICALS_BYTES {
+        return Err(Gf2Error::Memory(format!(
+            "css_logicals estimated dense footprint ({total_bytes} bytes) exceeds {MAX_CSS_LOGICALS_BYTES}-byte limit"
+        )));
     }
     Ok(())
 }
@@ -111,12 +138,27 @@ impl BitMat {
     }
 
     /// Fallibly allocate an `nrows x ncols` zero matrix, returning
-    /// [`Gf2Error::Shape`] on dimension overflow or [`Gf2Error::Memory`] on OOM.
+    /// [`Gf2Error::Shape`] on `usize` dimension overflow or [`Gf2Error::Memory`]
+    /// if the packed buffer exceeds the 4 GiB fallible single-matrix cap or the
+    /// allocator rejects the reservation (best-effort below the cap on
+    /// overcommitting operating systems).
     pub fn try_zeros(nrows: usize, ncols: usize) -> Result<Self, Gf2Error> {
         let words = bits::words_for(ncols);
         let len = nrows
             .checked_mul(words)
             .ok_or_else(|| Gf2Error::Shape(format!("dimensions {nrows} x {ncols} overflow")))?;
+        let bytes = (len as u64)
+            .checked_mul(std::mem::size_of::<Word>() as u64)
+            .ok_or_else(|| {
+                Gf2Error::Memory(format!(
+                    "BitMat ({nrows} x {ncols}) exceeds addressable memory"
+                ))
+            })?;
+        if bytes > MAX_TRY_ZEROS_BYTES {
+            return Err(Gf2Error::Memory(format!(
+                "BitMat ({nrows} x {ncols}, {bytes} bytes) exceeds {MAX_TRY_ZEROS_BYTES}-byte limit"
+            )));
+        }
         let data = try_vec_filled(len, 0u64, "BitMat")?;
         Ok(BitMat {
             nrows,
