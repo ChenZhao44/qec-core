@@ -539,6 +539,9 @@ impl BitMat {
     }
 
     /// Compute `self @ other^T (mod 2)` where `self` is `(m, k)` and `other` is `(n, k)`.
+    ///
+    /// Returns [`Gf2Error::Shape`] on mismatched column counts or [`Gf2Error::Memory`]
+    /// if the packed output exceeds the fallible allocation cap.
     pub fn matmul_transpose(&self, other: &BitMat) -> Result<BitMat, Gf2Error> {
         if self.ncols != other.ncols {
             return Err(Gf2Error::Shape(format!(
@@ -546,7 +549,7 @@ impl BitMat {
                 self.ncols, other.ncols
             )));
         }
-        let mut out = BitMat::zeros(self.nrows, other.nrows);
+        let mut out = BitMat::try_zeros(self.nrows, other.nrows)?;
         for i in 0..self.nrows {
             let a = self.row(i);
             for j in 0..other.nrows {
@@ -559,6 +562,9 @@ impl BitMat {
     }
 
     /// Compute `self @ other (mod 2)` where `self` is `(m, k)` and `other` is `(k, n)`.
+    ///
+    /// Returns [`Gf2Error::Shape`] on incompatible dimensions or [`Gf2Error::Memory`]
+    /// if the packed output exceeds the fallible allocation cap.
     pub fn matmul(&self, other: &BitMat) -> Result<BitMat, Gf2Error> {
         if self.ncols != other.nrows {
             return Err(Gf2Error::Shape(format!(
@@ -566,7 +572,7 @@ impl BitMat {
                 self.nrows, self.ncols, other.nrows, other.ncols
             )));
         }
-        let mut out = BitMat::zeros(self.nrows, other.ncols);
+        let mut out = BitMat::try_zeros(self.nrows, other.ncols)?;
         for i in 0..self.nrows {
             let a = self.row(i);
             let dst = out.row_mut(i);
@@ -630,6 +636,166 @@ impl BitMat {
                 (0..self.nrows).all(|j| !bits::dot_parity(self.row(j), x))
             })
             .collect())
+    }
+
+    /// Split a `(r, 2n)` symplectic matrix `[X | Z]` into `(X, Z)` each of shape `(r, n)`.
+    fn split_symplectic_halves(&self) -> Result<(BitMat, BitMat), Gf2Error> {
+        if !self.ncols.is_multiple_of(2) {
+            return Err(Gf2Error::Shape(format!(
+                "symplectic matrix must have even column count 2n, got {}",
+                self.ncols
+            )));
+        }
+        let n = self.ncols / 2;
+        let mut x = BitMat::try_zeros(self.nrows, n)?;
+        let mut z = BitMat::try_zeros(self.nrows, n)?;
+        if self.nrows == 0 || n == 0 {
+            return Ok((x, z));
+        }
+        let hw = x.words;
+        let left_keep = !trailing_mask(n);
+        let shift_w = n / WORD_BITS;
+        let shift_b = n % WORD_BITS;
+        for r in 0..self.nrows {
+            let src = self.row(r);
+            let dst_x = x.row_mut(r);
+            dst_x.copy_from_slice(&src[..hw]);
+            dst_x[hw - 1] &= left_keep;
+
+            let dst_z = z.row_mut(r);
+            if shift_b == 0 {
+                dst_z.copy_from_slice(&src[shift_w..shift_w + hw]);
+            } else {
+                let inv = WORD_BITS - shift_b;
+                for (k, slot) in dst_z.iter_mut().enumerate() {
+                    let lo = src[shift_w + k] >> shift_b;
+                    let hi = src.get(shift_w + k + 1).copied().unwrap_or(0) << inv;
+                    *slot = lo | hi;
+                }
+            }
+        }
+        Ok((x, z))
+    }
+
+    /// Concatenate `(X, Z)` each of shape `(r, n)` horizontally into `[X | Z]` of shape `(r, 2n)`.
+    fn merge_symplectic_halves(x: &BitMat, z: &BitMat) -> Result<BitMat, Gf2Error> {
+        debug_assert_eq!(x.nrows, z.nrows);
+        debug_assert_eq!(x.ncols, z.ncols);
+        let nrows = x.nrows;
+        let n = x.ncols;
+        let mut out = BitMat::try_zeros(nrows, n * 2)?;
+        if nrows == 0 || n == 0 {
+            return Ok(out);
+        }
+        let hw = x.words;
+        let shift_w = n / WORD_BITS;
+        let shift_b = n % WORD_BITS;
+        for r in 0..nrows {
+            let src_x = x.row(r);
+            let src_z = z.row(r);
+            let dst = out.row_mut(r);
+            dst[..hw].copy_from_slice(src_x);
+            if shift_b == 0 {
+                dst[shift_w..shift_w + hw].copy_from_slice(src_z);
+            } else {
+                let inv = WORD_BITS - shift_b;
+                for (k, &w) in src_z.iter().enumerate() {
+                    dst[shift_w + k] |= w << shift_b;
+                    let carry = w >> inv;
+                    if carry != 0 {
+                        dst[shift_w + k + 1] |= carry;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Binary symplectic inner product matrix between rows of `self` `(r_u, 2n)` and `other` `(r_v, 2n)`:
+    /// `out[i, j] = (u_x[i] . v_z[j] + u_z[i] . v_x[j]) mod 2`.
+    pub fn symplectic_product(&self, other: &BitMat) -> Result<BitMat, Gf2Error> {
+        if self.ncols != other.ncols {
+            return Err(Gf2Error::Shape(format!(
+                "symplectic width mismatch: {} != {}",
+                self.ncols, other.ncols
+            )));
+        }
+        let (ux, uz) = self.split_symplectic_halves()?;
+        let (vx, vz) = other.split_symplectic_halves()?;
+        let mut out = BitMat::try_zeros(self.nrows, other.nrows)?;
+        if self.nrows == 0 || other.nrows == 0 || ux.ncols == 0 {
+            return Ok(out);
+        }
+        for i in 0..self.nrows {
+            let xa = ux.row(i);
+            let xb = uz.row(i);
+            for j in 0..other.nrows {
+                if bits::dot_parity(xa, vz.row(j)) ^ bits::dot_parity(xb, vx.row(j)) {
+                    out.set(i, j);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Greedy symplectic Gram-Schmidt over GF(2) on a non-degenerate `2k x 2n` basis,
+    /// returning canonical dual pairs `(Lx, Lz)` each of shape `(k, 2n)` satisfying
+    /// `Lx @ Lambda @ Lx^T == 0`, `Lz @ Lambda @ Lz^T == 0`, and `Lx @ Lambda @ Lz^T == I_k`.
+    pub fn symplectic_gram_schmidt(&self) -> Result<(BitMat, BitMat), Gf2Error> {
+        let (mut qa, mut qb) = self.split_symplectic_halves()?;
+        let m = self.nrows;
+        let n = qa.ncols;
+        if !m.is_multiple_of(2) {
+            return Err(Gf2Error::Value(
+                "Logical quotient symplectic form is degenerate".to_string(),
+            ));
+        }
+        let k = m / 2;
+        if k == 0 {
+            return Ok((
+                BitMat::try_zeros(0, self.ncols)?,
+                BitMat::try_zeros(0, self.ncols)?,
+            ));
+        }
+        let mut lx_a = BitMat::try_zeros(k, n)?;
+        let mut lx_b = BitMat::try_zeros(k, n)?;
+        let mut lz_a = BitMat::try_zeros(k, n)?;
+        let mut lz_b = BitMat::try_zeros(k, n)?;
+        let mut pool: Vec<usize> = (0..m).collect();
+        for pair in 0..k {
+            let x = pool.remove(0);
+            let partner_pos = pool.iter().position(|&c| {
+                bits::dot_parity(qa.row(x), qb.row(c)) ^ bits::dot_parity(qb.row(x), qa.row(c))
+            });
+            let Some(pos) = partner_pos else {
+                return Err(Gf2Error::Value(
+                    "Logical quotient symplectic form is degenerate".to_string(),
+                ));
+            };
+            let z = pool.remove(pos);
+            lx_a.row_mut(pair).copy_from_slice(qa.row(x));
+            lx_b.row_mut(pair).copy_from_slice(qb.row(x));
+            lz_a.row_mut(pair).copy_from_slice(qa.row(z));
+            lz_b.row_mut(pair).copy_from_slice(qb.row(z));
+            for &c in &pool {
+                let ip_z =
+                    bits::dot_parity(qa.row(c), qb.row(z)) ^ bits::dot_parity(qb.row(c), qa.row(z));
+                let ip_x =
+                    bits::dot_parity(qa.row(c), qb.row(x)) ^ bits::dot_parity(qb.row(c), qa.row(x));
+                if ip_z {
+                    qa.xor_rows(x, c, 0);
+                    qb.xor_rows(x, c, 0);
+                }
+                if ip_x {
+                    qa.xor_rows(z, c, 0);
+                    qb.xor_rows(z, c, 0);
+                }
+            }
+        }
+        Ok((
+            Self::merge_symplectic_halves(&lx_a, &lx_b)?,
+            Self::merge_symplectic_halves(&lz_a, &lz_b)?,
+        ))
     }
 
     /// In-place full reduced row echelon form. Returns pivot columns; rows

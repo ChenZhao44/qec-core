@@ -420,3 +420,88 @@ def test_core_gf2_css_logicals_csr_validation() -> None:
     empty_wide = sp.csr_matrix((1 << 21, 1 << 22), dtype=np.uint8)
     with pytest.raises(MemoryError):
         gf2.css_logicals_csr(empty_wide, empty_wide)
+
+
+def test_stage3_csr_rank_matmul_1d_reduce_and_canonical_csr_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core = pytest.importorskip("qec_core._core")
+    rng = np.random.default_rng(1234)
+
+    # Canonical CSR fast path preserves defensive copy and falls back on non-1 uint8 entries.
+    a = rng.integers(0, 2, size=(12, 70), dtype=np.uint8)
+    csr = gf2.as_binary_csr(a)
+    csr_fast = gf2.as_binary_csr(csr)
+    assert csr_fast is not csr
+    assert csr_fast.has_canonical_format and csr_fast.has_sorted_indices
+    csr_fast.data[:] = 0
+    assert csr.nnz == int(a.sum())
+
+    csr_twos = csr.copy()
+    csr_twos.data[:] = 2
+    assert gf2.as_binary_csr(csr_twos).nnz == 0
+
+    # MOD-1 regression: malformed CSR with out-of-bounds or negative indices, or stale
+    # has_canonical_format after manual index mutation, must never bypass validation.
+    bad_oob = sp.csr_matrix(
+        (np.array([1], dtype=np.uint8), np.array([10], dtype=np.int32), np.array([0, 1, 1])),
+        shape=(2, 3),
+    )
+    bad_oob.has_canonical_format = True
+    bad_oob.has_sorted_indices = True
+    with pytest.raises(ValueError):
+        gf2.as_binary_csr(bad_oob)
+    with pytest.raises(ValueError):
+        gf2.as_binary_dense(bad_oob)
+
+    bad_neg = sp.csr_matrix(
+        (np.array([1], dtype=np.uint8), np.array([-1], dtype=np.int32), np.array([0, 1, 1])),
+        shape=(2, 3),
+    )
+    bad_neg.has_canonical_format = True
+    bad_neg.has_sorted_indices = True
+    with pytest.raises(ValueError):
+        gf2.as_binary_csr(bad_neg)
+    with pytest.raises(ValueError):
+        gf2.as_binary_dense(bad_neg)
+
+    stale_dup = sp.csr_matrix(np.array([[1, 1, 0], [0, 1, 0]], dtype=np.uint8))
+    stale_dup.sort_indices()
+    stale_dup.has_canonical_format = True
+    stale_dup.indices[1] = 0  # manually introduce duplicate in row 0 with stale flag
+    cleaned_dup = gf2.as_binary_csr(stale_dup)
+    assert np.array_equal(cleaned_dup.toarray(), np.array([[0, 0, 0], [0, 1, 0]], dtype=np.uint8))
+
+    # Sparse rank matches dense rank and rejects oversized/malformed inputs.
+    assert gf2.rank(csr) == gf2.rank(a)
+    assert core.gf2_rank_csr(12, 70, csr.indptr, csr.indices) == gf2.rank(a)
+    with pytest.raises(MemoryError):
+        core.gf2_rank_csr(1 << 21, 1 << 22, [0] * ((1 << 21) + 1), [])
+    with pytest.raises(ValueError):
+        core.gf2_rank_csr(1, 3, [0, 1], [3])
+
+    # gf2_matmul and gf2_matmul_transpose match int64 mod 2 across word boundaries.
+    b = rng.integers(0, 2, size=(70, 65), dtype=np.uint8)
+    c = rng.integers(0, 2, size=(15, 70), dtype=np.uint8)
+    assert np.array_equal(core.gf2_matmul(a, b), (a.astype(np.int64) @ b.astype(np.int64)) % 2)
+    assert np.array_equal(
+        core.gf2_matmul_transpose(a, c), (a.astype(np.int64) @ c.astype(np.int64).T) % 2
+    )
+
+    # 1D reduce & in_rowspace Rust vs Python fallback parity (including non-0/1 uint8 & empty).
+    rref_rows, piv = gf2.rref(a)
+    v_non01 = rng.integers(0, 10, size=70, dtype=np.uint8)
+    res_rs = gf2.reduce(v_non01, rref_rows, piv)
+    in_rs = gf2.in_rowspace(v_non01, rref_rows, piv)
+    empty_res_rs = gf2.reduce(np.zeros(0, dtype=np.uint8), np.zeros((0, 0), dtype=np.uint8), [])
+    empty_in_rs = gf2.in_rowspace(np.zeros(0, dtype=np.uint8), np.zeros((0, 0), dtype=np.uint8), [])
+    no_piv_rs = gf2.reduce(v_non01, np.zeros((0, 70), dtype=np.uint8), [])
+
+    monkeypatch.setattr(gf2, "_core", None)
+    assert np.array_equal(res_rs, gf2.reduce(v_non01, rref_rows, piv))
+    assert in_rs == gf2.in_rowspace(v_non01, rref_rows, piv)
+    assert np.array_equal(
+        empty_res_rs, gf2.reduce(np.zeros(0, dtype=np.uint8), np.zeros((0, 0), dtype=np.uint8), [])
+    )
+    assert empty_in_rs is True
+    assert np.array_equal(no_piv_rs, v_non01 & 1)

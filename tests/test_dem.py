@@ -542,3 +542,54 @@ def test_stim_repeat_shift_coordinates_and_decomposed_handling() -> None:
         DEMProblem.from_stim("not a dem")
     with pytest.raises(TypeError):
         dem.flatten_dem("not a dem")
+
+
+def test_eval_error_dense_high_degree_no_uint8_overflow_and_sparse_parity() -> None:
+    # 300 mechanisms all triggering detector 0 (> 256 so uint8 accumulation would overflow).
+    n_mech = 300
+    col_dets = [[0] for _ in range(n_mech)]
+    col_obs = [[0] if j % 3 == 0 else [] for j in range(n_mech)]
+    pb = DEMProblem(col_dets, col_obs, 2, 1)
+
+    # Dense error triggering all 300 mechanisms (even -> detector 0 parity = 0; 100 obs -> parity = 0).
+    e_all = np.ones(n_mech, dtype=np.uint8)
+    syn_all, obs_all = pb.eval_error(e_all)
+    assert np.array_equal(syn_all, np.array([0, 0], dtype=np.uint8))
+    assert np.array_equal(obs_all, np.array([0], dtype=np.uint8))
+
+    # 299 mechanisms (odd -> detector 0 parity = 1; 99 obs -> parity = 1).
+    e_299 = np.ones(n_mech, dtype=np.uint8)
+    e_299[0] = 0
+    syn_299, obs_299 = pb.eval_error(e_299)
+    assert np.array_equal(syn_299, np.array([1, 0], dtype=np.uint8))
+    assert np.array_equal(obs_299, np.array([1], dtype=np.uint8))
+
+    # Sparse error (weight 5) agrees with support-based syndrome / observable_flips.
+    e_sparse = np.zeros(n_mech, dtype=np.uint8)
+    sup = [0, 3, 6, 7, 299]
+    e_sparse[sup] = 1
+    syn_s, obs_s = pb.eval_error(e_sparse)
+    assert tuple(np.flatnonzero(syn_s).tolist()) == pb.syndrome(sup)
+    assert tuple(np.flatnonzero(obs_s).tolist()) == pb.observable_flips(sup)
+
+    # Mid-weight error (weight 500 on 10_000 mechanisms) matches support-based syndrome.
+    rng = np.random.default_rng(321)
+    big_dets = [rng.choice(120, size=3, replace=False).tolist() for _ in range(10_000)]
+    big_obs = [[0] if j % 7 == 0 else [] for j in range(10_000)]
+    pb_big = DEMProblem(big_dets, big_obs, 120, 1)
+    mid_sup = rng.choice(10_000, size=500, replace=False).tolist()
+    e_mid = np.zeros(10_000, dtype=np.uint8)
+    e_mid[mid_sup] = 1
+    syn_m, obs_m = pb_big.eval_error(e_mid)
+    assert tuple(np.flatnonzero(syn_m).tolist()) == pb_big.syndrome(mid_sup)
+    assert tuple(np.flatnonzero(obs_m).tolist()) == pb_big.observable_flips(mid_sup)
+
+    # MOD-1 regression: out-of-bounds CSR passed to DEMProblem.from_matrices raises ValueError.
+    bad_h = sp.csr_matrix(
+        (np.array([1], dtype=np.uint8), np.array([100], dtype=np.int32), np.array([0, 1, 1])),
+        shape=(2, 3),
+    )
+    bad_h.has_canonical_format = True
+    bad_h.has_sorted_indices = True
+    with pytest.raises(ValueError):
+        DEMProblem.from_matrices(bad_h, sp.csr_matrix((1, 3), dtype=np.uint8))

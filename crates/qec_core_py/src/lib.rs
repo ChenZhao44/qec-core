@@ -361,6 +361,82 @@ fn gf2_rank(py: Python<'_>, a: PyReadonlyArray2<'_, u8>) -> PyResult<usize> {
     Ok(py.detach(|| m.rank()))
 }
 
+/// Rank over GF(2) directly from CSR arrays (duplicates within a row cancel mod 2).
+#[pyfunction]
+fn gf2_rank_csr(
+    py: Python<'_>,
+    nrows: &Bound<'_, PyAny>,
+    ncols: &Bound<'_, PyAny>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
+) -> PyResult<usize> {
+    let nrows = extract_nonneg_usize(nrows, "nrows", false)?;
+    let ncols = extract_nonneg_usize(ncols, "ncols", false)?;
+    let indptr = extract_usize_vec(indptr, "indptr", false)?;
+    let indices = extract_usize_vec(indices, "indices", false)?;
+    py.detach(|| {
+        let m = BitMat::try_from_csr(nrows, ncols, &indptr, &indices)?;
+        Ok(m.rank())
+    })
+    .map_err(gf2_err_to_py)
+}
+
+/// Binary matrix product `A @ B (mod 2)`.
+#[pyfunction]
+fn gf2_matmul<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'py, u8>,
+    b: PyReadonlyArray2<'py, u8>,
+) -> PyResult<PyArray2U8<'py>> {
+    let am = bitmat_from_py(&a);
+    let bm = bitmat_from_py(&b);
+    let out = py.detach(|| am.matmul(&bm)).map_err(gf2_err_to_py)?;
+    Ok(bitmat_to_py(py, &out))
+}
+
+/// Binary matrix product `A @ B^T (mod 2)`.
+#[pyfunction]
+fn gf2_matmul_transpose<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'py, u8>,
+    b: PyReadonlyArray2<'py, u8>,
+) -> PyResult<PyArray2U8<'py>> {
+    let am = bitmat_from_py(&a);
+    let bm = bitmat_from_py(&b);
+    let out = py
+        .detach(|| am.matmul_transpose(&bm))
+        .map_err(gf2_err_to_py)?;
+    Ok(bitmat_to_py(py, &out))
+}
+
+/// Binary symplectic inner product matrix between rows of `u` and `v`.
+#[pyfunction]
+fn gf2_symplectic_product<'py>(
+    py: Python<'py>,
+    u: PyReadonlyArray2<'py, u8>,
+    v: PyReadonlyArray2<'py, u8>,
+) -> PyResult<PyArray2U8<'py>> {
+    let um = bitmat_from_py(&u);
+    let vm = bitmat_from_py(&v);
+    let out = py
+        .detach(|| um.symplectic_product(&vm))
+        .map_err(gf2_err_to_py)?;
+    Ok(bitmat_to_py(py, &out))
+}
+
+/// Greedy symplectic Gram-Schmidt over GF(2) on a non-degenerate `2k x 2n` quotient basis.
+#[pyfunction]
+fn gf2_symplectic_gram_schmidt<'py>(
+    py: Python<'py>,
+    quotient: PyReadonlyArray2<'py, u8>,
+) -> PyResult<(PyArray2U8<'py>, PyArray2U8<'py>)> {
+    let qm = bitmat_from_py(&quotient);
+    let (lx, lz) = py
+        .detach(|| qm.symplectic_gram_schmidt())
+        .map_err(gf2_err_to_py)?;
+    Ok((bitmat_to_py(py, &lx), bitmat_to_py(py, &lz)))
+}
+
 /// Right-kernel basis over GF(2), one basis vector per row.
 #[pyfunction]
 fn gf2_kernel<'py>(py: Python<'py>, a: PyReadonlyArray2<'py, u8>) -> PyResult<PyArray2U8<'py>> {
@@ -980,6 +1056,11 @@ impl PyCyclicParityCheck {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gf2_rref, m)?)?;
     m.add_function(wrap_pyfunction!(gf2_rank, m)?)?;
+    m.add_function(wrap_pyfunction!(gf2_rank_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(gf2_matmul, m)?)?;
+    m.add_function(wrap_pyfunction!(gf2_matmul_transpose, m)?)?;
+    m.add_function(wrap_pyfunction!(gf2_symplectic_product, m)?)?;
+    m.add_function(wrap_pyfunction!(gf2_symplectic_gram_schmidt, m)?)?;
     m.add_function(wrap_pyfunction!(gf2_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(gf2_in_rowspace, m)?)?;
     m.add_function(wrap_pyfunction!(gf2_reduce, m)?)?;

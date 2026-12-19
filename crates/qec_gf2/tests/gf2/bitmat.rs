@@ -563,3 +563,73 @@ fn forward_rank_and_lockstep_solve_square_edge_cases() {
         assert_eq!(a.matmul(&sol).unwrap(), rhs);
     }
 }
+
+#[test]
+fn symplectic_product_and_gram_schmidt_cross_word_boundaries() {
+    let mut rng = Rng::new(31415);
+    // Reject odd width.
+    assert!(matches!(
+        BitMat::zeros(2, 3).symplectic_product(&BitMat::zeros(2, 3)),
+        Err(Gf2Error::Shape(_))
+    ));
+    assert!(matches!(
+        BitMat::zeros(2, 3).symplectic_gram_schmidt(),
+        Err(Gf2Error::Shape(_))
+    ));
+    // Reject odd row count or degenerate symplectic form.
+    assert!(matches!(
+        BitMat::zeros(3, 4).symplectic_gram_schmidt(),
+        Err(Gf2Error::Value(_))
+    ));
+    assert!(matches!(
+        BitMat::zeros(2, 4).symplectic_gram_schmidt(),
+        Err(Gf2Error::Value(_))
+    ));
+
+    // Empty cases (including n = 0).
+    for cols in [0usize, 128] {
+        let (lx0, lz0) = BitMat::zeros(0, cols).symplectic_gram_schmidt().unwrap();
+        assert_eq!((lx0.nrows(), lx0.ncols()), (0, cols));
+        assert_eq!((lz0.nrows(), lz0.ncols()), (0, cols));
+        assert_eq!(
+            BitMat::zeros(2, cols)
+                .symplectic_product(&BitMat::zeros(3, cols))
+                .unwrap(),
+            BitMat::zeros(2, 3)
+        );
+    }
+
+    // Cross 64-bit boundaries: n = 1, 63, 64, 65, 128, 129.
+    for n in [1usize, 63, 64, 65, 128, 129] {
+        let k = n.min(8);
+        let mut q = BitMat::zeros(2 * k, 2 * n);
+        // Build canonical basis on the first k qubits (including bits near word boundaries)
+        // and scramble with invertible row operations so GS must actively orthogonalize.
+        let mut qubits: Vec<usize> = (0..k).collect();
+        if n > 65 && k >= 3 {
+            qubits[k - 1] = n - 1;
+            qubits[k - 2] = 64;
+            qubits[k - 3] = 63;
+        } else if n == 65 && k >= 2 {
+            qubits[k - 1] = 64;
+            qubits[k - 2] = 63;
+        }
+        for (i, &qb) in qubits.iter().enumerate() {
+            q.set(2 * i, qb);
+            q.set(2 * i + 1, n + qb);
+        }
+        for _ in 0..(4 * k) {
+            let src = (rng.next_u64() as usize) % (2 * k);
+            let dst = (rng.next_u64() as usize) % (2 * k);
+            if src != dst {
+                q.xor_rows(src, dst, 0);
+            }
+        }
+        let (lx, lz) = q.symplectic_gram_schmidt().unwrap();
+        assert_eq!((lx.nrows(), lx.ncols()), (k, 2 * n));
+        assert_eq!((lz.nrows(), lz.ncols()), (k, 2 * n));
+        assert_eq!(lx.symplectic_product(&lx).unwrap(), BitMat::zeros(k, k));
+        assert_eq!(lz.symplectic_product(&lz).unwrap(), BitMat::zeros(k, k));
+        assert_eq!(lx.symplectic_product(&lz).unwrap(), BitMat::identity(k));
+    }
+}
