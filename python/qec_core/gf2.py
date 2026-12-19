@@ -1,0 +1,448 @@
+"""GF(2) linear algebra over binary matrices.
+
+Uses the compiled Rust bit-packed kernels (``qec_core._core``) by default,
+with a 64-bit word-packed NumPy fallback used when ``_core`` is unavailable
+or disabled in tests.
+
+Input convention:
+    Inputs must have boolean, integer, or exact finite integral float dtype
+    (or an object array of exact Python bool/int/integral-float values).
+    Complex arrays, NaN, inf, out-of-range floats (``|x| > 2**53``), and
+    non-integral values raise ``ValueError``. Integer values are reduced
+    modulo 2 via their least significant bit (``x & 1``).
+"""
+
+from __future__ import annotations
+
+import math
+import operator
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+try:
+    from . import _core
+except ImportError:  # pragma: no cover - fallback when extension is unavailable
+    _core = None
+
+__all__ = [
+    "as_binary_dense",
+    "css_logicals",
+    "in_rowspace",
+    "in_rowspace_batch",
+    "kernel",
+    "logical_basis",
+    "rank",
+    "reduce",
+    "reduce_batch",
+    "rref",
+    "solve_square",
+    "zero_syndrome",
+]
+
+
+_MAX_EXACT_FLOAT_INT = float(1 << 53)
+
+
+def _to_binary_array(arr: NDArray[Any]) -> NDArray[np.uint8]:
+    if np.issubdtype(arr.dtype, np.bool_):
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    if np.issubdtype(arr.dtype, np.integer):
+        return np.ascontiguousarray((arr & 1).astype(np.uint8, copy=False))
+    if np.issubdtype(arr.dtype, np.floating):
+        if arr.size == 0:
+            return np.zeros(arr.shape, dtype=np.uint8)
+        farr = arr if arr.dtype.itemsize > 8 else np.asarray(arr, dtype=np.float64)
+        limit = np.asarray(_MAX_EXACT_FLOAT_INT, dtype=farr.dtype)
+        if not np.all(np.isfinite(farr)):
+            raise ValueError("Binary input contains non-finite (NaN or inf) float values")
+        if np.any(np.abs(farr) > limit) or not np.all(np.trunc(farr) == farr):
+            raise ValueError("Binary float input must contain exact finite integers within +-2**53")
+        return np.ascontiguousarray((farr.astype(np.int64) & 1).astype(np.uint8, copy=False))
+    if arr.dtype == object:
+        if arr.size == 0:
+            return np.zeros(arr.shape, dtype=np.uint8)
+        out = np.empty(arr.size, dtype=np.uint8)
+        for i, val in enumerate(arr.flat):
+            if isinstance(val, (bool, np.bool_)):
+                out[i] = int(val)
+            elif isinstance(val, (int, np.integer)):
+                out[i] = int(val) & 1
+            elif isinstance(val, (float, np.floating)):
+                fv = float(val)
+                if not math.isfinite(fv) or abs(fv) > _MAX_EXACT_FLOAT_INT or not fv.is_integer():
+                    raise ValueError(f"Non-integral or non-finite value {val!r} in binary input")
+                out[i] = int(fv) & 1
+            else:
+                raise ValueError(
+                    f"Expected boolean, integer, or exact integral float element, got {type(val).__name__}"
+                )
+        return out.reshape(arr.shape)
+    raise ValueError(
+        f"Expected boolean, integer, or exact integral float input, got dtype {arr.dtype}"
+    )
+
+
+def as_binary_dense(mat: Any) -> NDArray[np.uint8]:
+    """Convert a 2D dense array or sparse matrix to a contiguous uint8 0/1 array."""
+    if hasattr(mat, "toarray"):
+        arr = np.asarray(mat.toarray())
+    else:
+        arr = np.asarray(mat)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D matrix, got shape {arr.shape}")
+    return _to_binary_array(arr)
+
+
+def _as_binary_1d(vec: Any) -> NDArray[np.uint8]:
+    arr = np.asarray(vec)
+    if arr.ndim != 1:
+        raise ValueError(f"Expected 1D vector, got shape {arr.shape}")
+    return _to_binary_array(arr)
+
+
+def _as_binary_2d_batch(vecs: Any) -> NDArray[np.uint8]:
+    """Convert a 1D vector, 2D dense array, or sparse matrix to a 2D binary array."""
+    if hasattr(vecs, "toarray"):
+        return as_binary_dense(vecs)
+    arr = np.asarray(vecs)
+    if arr.ndim == 1:
+        arr = arr[np.newaxis, :]
+    return as_binary_dense(arr)
+
+
+def _normalize_rref_rows(rref_rows: Any, ncols: int) -> NDArray[np.uint8]:
+    if hasattr(rref_rows, "toarray"):
+        return as_binary_dense(rref_rows)
+    if isinstance(rref_rows, np.ndarray) and rref_rows.ndim == 2:
+        return as_binary_dense(rref_rows)
+    if len(rref_rows) == 0:
+        return np.zeros((0, ncols), dtype=np.uint8)
+    return as_binary_dense(np.asarray(rref_rows))
+
+
+def _normalize_pivots(pivot_cols: Sequence[int], ncols: int) -> list[int]:
+    pivots: list[int] = []
+    for p in pivot_cols:
+        if isinstance(p, (bool, np.bool_)):
+            raise ValueError(f"pivot column must be an integer, got {type(p).__name__}")
+        try:
+            idx = operator.index(p)
+        except TypeError as exc:
+            raise ValueError(f"pivot column must be an integer, got {type(p).__name__}") from exc
+        if idx < 0 or idx >= ncols:
+            raise ValueError("pivot column out of range")
+        pivots.append(idx)
+    return pivots
+
+
+def _pack_rows(mat: NDArray[np.uint8]) -> NDArray[np.uint64]:
+    """Pack an (m, n) binary array into (m, ceil(n/64)) little-endian uint64 bit-words."""
+    m, n = mat.shape
+    if m == 0 or n == 0:
+        return np.zeros((m, (n + 63) // 64), dtype=np.dtype("<u8"))
+    pad = (-n) % 64
+    padded = np.pad(mat, ((0, 0), (0, pad)), mode="constant") if pad else mat
+    bits = np.packbits(padded.reshape(m, -1, 8), axis=-1, bitorder="little").reshape(m, -1)
+    return np.ascontiguousarray(bits).view(np.dtype("<u8"))
+
+
+def _unpack_rows(words: NDArray[np.uint64], n: int) -> NDArray[np.uint8]:
+    """Unpack (m, ceil(n/64)) little-endian uint64 bit-words back into (m, n) uint8."""
+    m = words.shape[0]
+    if m == 0 or n == 0:
+        return np.zeros((m, n), dtype=np.uint8)
+    raw = np.ascontiguousarray(words, dtype=np.dtype("<u8")).view(np.uint8)
+    return np.unpackbits(raw, axis=1, bitorder="little")[:, :n].copy()
+
+
+def _rref_py(mat: Any) -> tuple[NDArray[np.uint8], list[int]]:
+    dense = as_binary_dense(mat)
+    m, n = dense.shape
+    if m == 0 or n == 0:
+        return np.zeros((0, n), dtype=np.uint8), []
+    words = _pack_rows(dense)
+    pivots: list[int] = []
+    row = 0
+    for col in range(n):
+        word = col >> 6
+        mask = np.uint64(1) << np.uint64(col & 63)
+        nz = np.flatnonzero(words[row:, word] & mask)
+        if nz.size == 0:
+            continue
+        piv = row + int(nz[0])
+        if piv != row:
+            words[[row, piv]] = words[[piv, row]]
+        has_bit = (words[:, word] & mask) != 0
+        has_bit[row] = False
+        if np.any(has_bit):
+            words[has_bit] ^= words[row]
+        pivots.append(col)
+        row += 1
+        if row == m:
+            break
+    return _unpack_rows(words[:row], n), pivots
+
+
+def _kernel_py(mat: Any) -> NDArray[np.uint8]:
+    dense = as_binary_dense(mat)
+    _, n = dense.shape
+    reduced, pivots = _rref_py(dense)
+    piv_set = set(pivots)
+    free = [c for c in range(n) if c not in piv_set]
+    if not free:
+        return np.zeros((0, n), dtype=np.uint8)
+    ker = np.zeros((len(free), n), dtype=np.uint8)
+    for i, f in enumerate(free):
+        ker[i, f] = 1
+        if pivots:
+            ker[i, pivots] = reduced[:, f]
+    return ker
+
+
+def _reduce_vec_py(
+    v: NDArray[np.uint8],
+    rref_rows: NDArray[np.uint8],
+    pivots: list[int],
+) -> NDArray[np.uint8]:
+    if len(pivots) > rref_rows.shape[0]:
+        raise ValueError("more pivots than RREF rows")
+    if rref_rows.shape[1] != v.shape[0]:
+        raise ValueError("column count mismatch")
+    residual = v.copy()
+    for i, pc in enumerate(pivots):
+        if residual[pc]:
+            residual ^= rref_rows[i]
+    return residual
+
+
+def _solve_square_py(a_mat: NDArray[np.uint8], b_mat: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    n = a_mat.shape[0]
+    if a_mat.shape != (n, n) or b_mat.shape[0] != n:
+        raise ValueError(f"incompatible shapes for solve_square: A={a_mat.shape}, B={b_mat.shape}")
+    if n == 0:
+        return np.zeros((0, b_mat.shape[1]), dtype=np.uint8)
+    aug = np.concatenate([a_mat, b_mat], axis=1)
+    reduced, pivots = _rref_py(aug)
+    if len(pivots) < n or pivots[n - 1] != n - 1:
+        raise ValueError("matrix is singular over GF(2)")
+    return reduced[:n, n:].copy()
+
+
+def _complement_basis_py(
+    space: NDArray[np.uint8], subspace: NDArray[np.uint8]
+) -> NDArray[np.uint8]:
+    m, n = space.shape
+    if m == 0:
+        return np.zeros((0, n), dtype=np.uint8)
+    r_sub, piv_sub = _rref_py(subspace)
+    w_space = _pack_rows(space)
+    if piv_sub:
+        w_sub = _pack_rows(r_sub)
+        for idx, col in enumerate(piv_sub):
+            word = col >> 6
+            mask = np.uint64(1) << np.uint64(col & 63)
+            has_bit = (w_space[:, word] & mask) != 0
+            if np.any(has_bit):
+                w_space[has_bit] ^= w_sub[idx]
+    orig_idx = np.arange(m, dtype=np.int64)
+    chosen: list[int] = []
+    row = 0
+    for col in range(n):
+        word = col >> 6
+        mask = np.uint64(1) << np.uint64(col & 63)
+        nz = np.flatnonzero(w_space[row:, word] & mask)
+        if nz.size == 0:
+            continue
+        piv = row + int(nz[0])
+        if piv != row:
+            w_space[[row, piv]] = w_space[[piv, row]]
+            orig_idx[[row, piv]] = orig_idx[[piv, row]]
+        chosen.append(int(orig_idx[row]))
+        below = (w_space[row + 1 :, word] & mask) != 0
+        if np.any(below):
+            w_space[row + 1 :][below] ^= w_space[row]
+        row += 1
+        if row == m:
+            break
+    if not chosen:
+        return np.zeros((0, n), dtype=np.uint8)
+    return space[chosen].copy()
+
+
+def _logical_basis_py(h_check: NDArray[np.uint8], h_stab: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    if h_check.shape[1] != h_stab.shape[1]:
+        raise ValueError(f"column count mismatch: {h_check.shape[1]} != {h_stab.shape[1]}")
+    if np.any((h_check.astype(np.int64) @ h_stab.astype(np.int64).T) % 2):
+        raise ValueError(
+            "H_check and H_stab are not orthogonal over GF(2): H_check @ H_stab^T != 0"
+        )
+    n = h_check.shape[1]
+    ker = _kernel_py(h_check)
+    if ker.shape[0] == 0:
+        return np.zeros((0, n), dtype=np.uint8)
+    stab_rref, stab_pivots = _rref_py(h_stab)
+    if stab_pivots:
+        reduced = np.array([_reduce_vec_py(v, stab_rref, stab_pivots) for v in ker], dtype=np.uint8)
+    else:
+        reduced = ker
+    basis, _ = _rref_py(reduced)
+    return basis
+
+
+def _css_logicals_py(
+    hx: NDArray[np.uint8], hz: NDArray[np.uint8]
+) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
+    if hx.shape[1] != hz.shape[1]:
+        raise ValueError(f"Hx and Hz column counts differ: {hx.shape[1]} != {hz.shape[1]}")
+    if np.any((hx.astype(np.int64) @ hz.astype(np.int64).T) % 2):
+        raise ValueError("Hx and Hz are not orthogonal over GF(2): Hx @ Hz^T != 0")
+    n = hx.shape[1]
+    ker_z = _kernel_py(hz)
+    lx = _complement_basis_py(ker_z, hx)
+    k = lx.shape[0]
+    if k == 0:
+        return np.zeros((0, n), dtype=np.uint8), np.zeros((0, n), dtype=np.uint8)
+    ker_x = _kernel_py(hx)
+    lz_raw = _complement_basis_py(ker_x, hz)
+    if lz_raw.shape[0] != k:
+        raise ValueError(
+            f"CSS logical dimension mismatch: dim(Lx)={k} != dim(Lz)={lz_raw.shape[0]}"
+        )
+    gram = ((lx.astype(np.int64) @ lz_raw.astype(np.int64).T) % 2).astype(np.uint8)
+    gram_inv = _solve_square_py(gram, np.eye(k, dtype=np.uint8))
+    lz = ((gram_inv.T.astype(np.int64) @ lz_raw.astype(np.int64)) % 2).astype(np.uint8)
+    return lx, lz
+
+
+def rref(mat: Any) -> tuple[NDArray[np.uint8], list[int]]:
+    """Reduced row echelon form over GF(2).
+
+    Returns ``(rows, pivot_cols)``: the nonzero RREF rows and the pivot column
+    index of each row.
+    """
+    dense = as_binary_dense(mat)
+    if dense.shape[0] == 0 or dense.shape[1] == 0:
+        return np.zeros((0, dense.shape[1]), dtype=np.uint8), []
+    if _core is not None:
+        rows, piv = _core.gf2_rref(dense)
+        return rows, list(piv)
+    return _rref_py(dense)
+
+
+def rank(mat: Any) -> int:
+    """Rank of ``mat`` over GF(2)."""
+    dense = as_binary_dense(mat)
+    if dense.shape[0] == 0 or dense.shape[1] == 0:
+        return 0
+    if _core is not None:
+        return int(_core.gf2_rank(dense))
+    _, pivots = _rref_py(dense)
+    return len(pivots)
+
+
+def kernel(mat: Any) -> NDArray[np.uint8]:
+    """Right kernel basis of ``mat`` over GF(2): rows span ``{v : mat @ v = 0 (mod 2)}``."""
+    dense = as_binary_dense(mat)
+    if dense.shape[0] == 0:
+        return np.eye(dense.shape[1], dtype=np.uint8)
+    if _core is not None:
+        return _core.gf2_kernel(dense)
+    return _kernel_py(dense)
+
+
+def reduce(v: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> NDArray[np.uint8]:
+    """Reduce 1D binary vector ``v`` modulo the rowspace ``(rref_rows, pivot_cols)``."""
+    vec = _as_binary_1d(v)
+    rows = _normalize_rref_rows(rref_rows, vec.shape[0])
+    pivots = _normalize_pivots(pivot_cols, vec.shape[0])
+    return _reduce_vec_py(vec, rows, pivots)
+
+
+def reduce_batch(V: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> NDArray[np.uint8]:
+    """Vectorized coset reduction for each row of 2D matrix ``V``."""
+    vecs = _as_binary_2d_batch(V)
+    rows = _normalize_rref_rows(rref_rows, vecs.shape[1])
+    pivots = _normalize_pivots(pivot_cols, vecs.shape[1])
+    if _core is not None:
+        return _core.gf2_reduce(rows, pivots, vecs)
+    if len(pivots) > rows.shape[0]:
+        raise ValueError("more pivots than RREF rows")
+    if rows.shape[1] != vecs.shape[1]:
+        raise ValueError("column count mismatch")
+    if vecs.shape[0] == 0:
+        return vecs.copy()
+    return np.array([_reduce_vec_py(v, rows, pivots) for v in vecs], dtype=np.uint8)
+
+
+def in_rowspace(v: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> bool:
+    """True iff 1D vector ``v`` lies in the rowspace ``(rref_rows, pivot_cols)``."""
+    return not bool(np.any(reduce(v, rref_rows, pivot_cols)))
+
+
+def in_rowspace_batch(V: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> NDArray[np.bool_]:
+    """Vectorized rowspace membership for every row of ``V``."""
+    vecs = _as_binary_2d_batch(V)
+    rows = _normalize_rref_rows(rref_rows, vecs.shape[1])
+    pivots = _normalize_pivots(pivot_cols, vecs.shape[1])
+    if _core is not None:
+        return np.asarray(_core.gf2_in_rowspace(rows, pivots, vecs), dtype=bool)
+    res = reduce_batch(vecs, rows, pivots)
+    return ~np.any(res, axis=1)
+
+
+def zero_syndrome(H: Any, V: Any) -> NDArray[np.bool_]:
+    """Batch syndrome test: for each row ``v`` of ``V``, whether ``H @ v == 0 (mod 2)``."""
+    hm = as_binary_dense(H)
+    vecs = _as_binary_2d_batch(V)
+    if hm.shape[1] != vecs.shape[1]:
+        raise ValueError(f"column count mismatch: {hm.shape[1]} != {vecs.shape[1]}")
+    if _core is not None:
+        return np.asarray(_core.gf2_zero_syndrome(hm, vecs), dtype=bool)
+    if vecs.shape[0] == 0:
+        return np.zeros(0, dtype=bool)
+    if hm.shape[0] == 0:
+        return np.ones(vecs.shape[0], dtype=bool)
+    syn = (vecs.astype(np.int64) @ hm.astype(np.int64).T) % 2
+    return ~np.any(syn, axis=1)
+
+
+def solve_square(a_mat: Any, b_mat: Any) -> NDArray[np.uint8]:
+    """Solve ``A @ X = B (mod 2)`` for square invertible binary matrix ``A``."""
+    a_bin = as_binary_dense(a_mat)
+    b_bin = as_binary_dense(b_mat)
+    if _core is not None:
+        return _core.gf2_solve_square(a_bin, b_bin)
+    return _solve_square_py(a_bin, b_bin)
+
+
+def logical_basis(h_check: Any, h_stab: Any) -> tuple[NDArray[np.uint8], int]:
+    """Basis for the logical quotient ``ker(h_check) / rowspace(h_stab)``.
+
+    Validates ``h_check @ h_stab.T == 0 (mod 2)`` (i.e. ``rowspace(h_stab) <= ker(h_check)``).
+    Returns ``(L, k)`` where ``L`` has ``k`` rows in RREF form spanning the quotient.
+    """
+    hc = as_binary_dense(h_check)
+    hs = as_binary_dense(h_stab)
+    if _core is not None:
+        basis = _core.gf2_logical_basis(hc, hs)
+    else:
+        basis = _logical_basis_py(hc, hs)
+    return basis, int(basis.shape[0])
+
+
+def css_logicals(hx: Any, hz: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
+    """Compute canonical dual logical operator bases ``(Lx, Lz)`` for CSS code ``(Hx, Hz)``.
+
+    Satisfies:
+    - ``Lx @ Hz.T == 0 (mod 2)``
+    - ``Lz @ Hx.T == 0 (mod 2)``
+    - ``Lx @ Lz.T == I_k (mod 2)``
+    """
+    hx_d = as_binary_dense(hx)
+    hz_d = as_binary_dense(hz)
+    if _core is not None:
+        return _core.gf2_css_logicals(hx_d, hz_d)
+    return _css_logicals_py(hx_d, hz_d)

@@ -1,0 +1,67 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "qec-core"
+version = "0.1.0"
+description = "Core GF(2) linear algebra and foundational primitives for quantum error correction"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Chen Zhao", email = "czhao.quantum@outlook.com" }]
+requires-python = ">=3.10"
+keywords = ["quantum error correction", "GF(2)", "linear algebra", "qLDPC", "CSS codes"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.urls]
+Repository = "https://github.com/ChenZhao44/qec-core"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "hypothesis>=6.100",
+    "scipy>=1.10",
+    "ruff>=0.14",
+    "pyright>=1.1.390",
+    "maturin>=1.9,<2",
+]
+
+[tool.maturin]
+python-source = "python"
+python-packages = ["qec_core"]
+module-name = "qec_core._core"
+manifest-path = "crates/qec_core_py/Cargo.toml"
+features = ["pyo3/extension-module"]
+include = [{ path = "LICENSE", format = "sdist" }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pyright]
+include = ["python/qec_core", "tests"]
+pythonVersion = "3.10"
+typeCheckingMode = "standard"

@@ -1,0 +1,20 @@
+[package]
+name = "qec-core-py"
+description = "Python bindings for qec-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "_core"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+numpy = { workspace = true }
+pyo3 = { workspace = true }
+qec-gf2 = { workspace = true }
