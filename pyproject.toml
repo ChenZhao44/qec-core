@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "qec-core"
-version = "0.3.0"
+version = "0.4.0"
 description = "Core GF(2) linear algebra and foundational primitives for quantum error correction"
 readme = "README.md"
 license = "MIT"
@@ -30,6 +30,9 @@ dependencies = [
     "scipy>=1.10",
 ]
 
+[project.optional-dependencies]
+stim = ["stim>=1.13"]
+
 [project.urls]
 Repository = "https://github.com/ChenZhao44/qec-core"
 
@@ -40,6 +43,7 @@ dev = [
     "ruff>=0.14",
     "pyright>=1.1.390",
     "maturin>=1.9,<2",
+    "stim>=1.13",
 ]
 
 [tool.maturin]
