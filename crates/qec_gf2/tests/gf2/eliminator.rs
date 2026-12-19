@@ -295,3 +295,36 @@ fn eliminator_exact_word_boundary_rows_and_target_flips() {
         }
     }
 }
+
+#[test]
+fn set_target_and_flip_before_same_stride_grow_rows_keep_new_rows_zero() {
+    for reduction in [Reduction::Forward, Reduction::Full] {
+        // Start with 65 rows (stride = 2), grow to 120 (stride stays 2, same-stride growth),
+        // also test reset() from a larger stride back to smaller rows followed by growth.
+        let mut elim = ColumnEliminator::new(130, reduction);
+        elim.push_column(&[0, 129]);
+        elim.set_target(&[0, 129]);
+        elim.reset(65);
+        assert_eq!(elim.rows(), 65);
+        elim.set_target(&[0, 64]);
+        elim.flip_target_row(1);
+        assert_eq!(elim.push_column(&[0, 1]), Pushed::Pivot(0));
+        assert_eq!(elim.push_column(&[64]), Pushed::Pivot(1));
+        assert!(elim.target_in_span());
+
+        // Same-stride growth (65 -> 80, stride still >= 2): new rows must remain zero.
+        elim.grow_rows(80);
+        assert!(elim.target_in_span());
+        let mut coeff = BitVec::zeros(0);
+        elim.solve_target(&mut coeff);
+        assert_eq!(coeff.iter_ones().collect::<Vec<_>>(), vec![0, 1]);
+
+        // Flipping a newly grown row moves the target out of span until a column covers it.
+        elim.flip_target_row(79);
+        assert!(!elim.target_in_span());
+        assert_eq!(elim.push_column(&[79]), Pushed::Pivot(2));
+        assert!(elim.target_in_span());
+        elim.solve_target(&mut coeff);
+        assert_eq!(coeff.iter_ones().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+}

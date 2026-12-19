@@ -46,7 +46,8 @@ impl SparseBinaryMatrix {
         Self::finish_from_csc(rows, cols, col_ptr, row_idx)
     }
 
-    /// Build from columns whose row indices are already strictly ascending and `< rows`.
+    /// Build from columns whose row indices are expected to be strictly ascending
+    /// and `< rows` (validated in release builds without re-sorting).
     pub(crate) fn from_sorted_columns(
         rows: usize,
         columns: Vec<Vec<usize>>,
@@ -62,13 +63,22 @@ impl SparseBinaryMatrix {
         let mut col_ptr = Vec::with_capacity(cols + 1);
         let mut row_idx = Vec::with_capacity(total_nnz);
         col_ptr.push(0);
-        for entries in columns {
-            debug_assert!(
-                entries.windows(2).all(|w| w[0] < w[1]),
-                "from_sorted_columns expects strictly ascending entries"
-            );
+        for (col, entries) in columns.into_iter().enumerate() {
+            let mut prev: Option<usize> = None;
             for row in entries {
-                debug_assert!(row < rows, "row index {row} out of range for {rows} rows");
+                if row >= rows {
+                    return Err(Gf2Error::Index(format!(
+                        "row index {row} in column {col} is out of range for {rows} rows"
+                    )));
+                }
+                if let Some(p) = prev {
+                    if row <= p {
+                        return Err(Gf2Error::Index(format!(
+                            "row index {row} in column {col} is not strictly ascending"
+                        )));
+                    }
+                }
+                prev = Some(row);
                 row_idx.push(row as u32);
             }
             col_ptr.push(row_idx.len());
@@ -263,25 +273,14 @@ impl SparseBinaryMatrix {
         if self.rows == 0 || self.cols == 0 {
             return 0;
         }
-        if self.rows <= self.cols {
-            let mut eliminator = ColumnEliminator::new(self.rows, Reduction::Forward);
-            for c in 0..self.cols {
-                if eliminator.rank() == self.rows {
-                    break;
-                }
-                eliminator.push_column(self.column(c));
+        let mut eliminator = ColumnEliminator::new(self.rows, Reduction::Forward);
+        for c in 0..self.cols {
+            if eliminator.rank() == self.rows {
+                break;
             }
-            eliminator.rank()
-        } else {
-            let mut eliminator = ColumnEliminator::new(self.cols, Reduction::Forward);
-            for r in 0..self.rows {
-                if eliminator.rank() == self.cols {
-                    break;
-                }
-                eliminator.push_column(self.row(r));
-            }
-            eliminator.rank()
+            eliminator.push_column(self.column(c));
         }
+        eliminator.rank()
     }
 }
 

@@ -753,11 +753,13 @@ impl BitMat {
         }
         let mut a = self.clone();
         let mut b = rhs.clone();
+        let aw = a.words;
+        let bw = b.words;
         // Forward elimination into upper triangular form with 1s on the diagonal.
         for c in 0..n {
             let wi = c >> 6;
             let bit = 1u64 << (c & 63);
-            let Some(p) = (c..n).find(|&i| a.data[i * a.words + wi] & bit != 0) else {
+            let Some(p) = (c..n).find(|&i| a.data[i * aw + wi] & bit != 0) else {
                 return Err(Gf2Error::Singular(
                     "matrix is singular over GF(2)".to_string(),
                 ));
@@ -766,21 +768,44 @@ impl BitMat {
                 a.swap_rows(c, p);
                 b.swap_rows(c, p);
             }
-            for i in (c + 1)..n {
-                if a.data[i * a.words + wi] & bit != 0 {
-                    a.xor_rows(c, i, wi);
-                    b.xor_rows(c, i, 0);
+            if c + 1 < n {
+                let (a_top, a_bot) = a.data.split_at_mut((c + 1) * aw);
+                let a_piv = &a_top[c * aw..(c + 1) * aw];
+                let (b_top, b_bot) = b.data.split_at_mut((c + 1) * bw);
+                let b_piv = &b_top[c * bw..(c + 1) * bw];
+                for k in 0..(n - c - 1) {
+                    let a_dst = &mut a_bot[k * aw..(k + 1) * aw];
+                    if a_dst[wi] & bit != 0 {
+                        bits::xor_assign(&mut a_dst[wi..], &a_piv[wi..]);
+                        if bw > 0 {
+                            let b_dst = &mut b_bot[k * bw..(k + 1) * bw];
+                            bits::xor_assign(b_dst, b_piv);
+                        }
+                    }
                 }
             }
         }
-        // Backward substitution directly onto `b` (no need to update `a`).
-        if m > 0 {
-            for c in (0..n).rev() {
-                let wi = c >> 6;
-                let bit = 1u64 << (c & 63);
-                for i in 0..c {
-                    if a.data[i * a.words + wi] & bit != 0 {
-                        b.xor_rows(c, i, 0);
+        // Row-oriented backward substitution directly onto `b`: scan contiguous
+        // set bits `j > i` of `a.row(i)` and XOR finalized `b.row(j)` into `b.row(i)`.
+        if bw > 0 {
+            for i in (0..n.saturating_sub(1)).rev() {
+                let start = i + 1;
+                let first_word = start >> 6;
+                let first_mask = Word::MAX << (start & 63);
+                let a_row = &a.data[i * aw..(i + 1) * aw];
+                let (b_top, b_solved) = b.data.split_at_mut(start * bw);
+                let b_dst = &mut b_top[i * bw..start * bw];
+                for (wi, &raw_word) in a_row.iter().enumerate().skip(first_word) {
+                    let mut w = if wi == first_word {
+                        raw_word & first_mask
+                    } else {
+                        raw_word
+                    };
+                    while w != 0 {
+                        let j = wi * WORD_BITS + w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let rel = j - start;
+                        bits::xor_assign(b_dst, &b_solved[rel * bw..(rel + 1) * bw]);
                     }
                 }
             }

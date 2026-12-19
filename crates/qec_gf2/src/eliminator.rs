@@ -45,6 +45,8 @@ pub struct ColumnEliminator {
     position: Vec<usize>,
     row_at: Vec<usize>,
     /// Pivot `i`'s row operation mask, `stride` words each.
+    /// Invariant: for `masks`, `upper`, `column`, `target`, and `scratch`, every bit at
+    /// position `>= rows` (including words `words_for(rows)..stride`) is always zero.
     masks: Vec<Word>,
     /// Forward reduction: pivot `i`'s reduced column, set at `i` and below.
     upper: Vec<Word>,
@@ -250,6 +252,12 @@ impl ColumnEliminator {
 
     /// Whether the target lies in the span of the pivots.
     pub fn target_in_span(&self) -> bool {
+        debug_assert!(
+            self.target[bits::words_for(self.rows)..]
+                .iter()
+                .all(|&w| w == 0),
+            "target has nonzero words past active rows"
+        );
         !bits::any_in(&self.target, self.rank, self.rows)
     }
 
@@ -298,8 +306,9 @@ impl ColumnEliminator {
         if wa == wb {
             let xor_mask = (1u64 << ba) | (1u64 << bb);
             let swap_word = |w: &mut Word| {
-                let diff = ((*w >> ba) ^ (*w >> bb)) & 1;
-                *w ^= 0u64.wrapping_sub(diff) & xor_mask;
+                if ((*w >> ba) ^ (*w >> bb)) & 1 != 0 {
+                    *w ^= xor_mask;
+                }
             };
             swap_word(&mut column[wa]);
             swap_word(&mut self.target[wa]);
@@ -310,10 +319,10 @@ impl ColumnEliminator {
             let ma = 1u64 << ba;
             let mb = 1u64 << bb;
             let swap_pair = |words: &mut [Word]| {
-                let diff = ((words[wa] >> ba) ^ (words[wb] >> bb)) & 1;
-                let toggle = 0u64.wrapping_sub(diff);
-                words[wa] ^= toggle & ma;
-                words[wb] ^= toggle & mb;
+                if ((words[wa] >> ba) ^ (words[wb] >> bb)) & 1 != 0 {
+                    words[wa] ^= ma;
+                    words[wb] ^= mb;
+                }
             };
             swap_pair(column);
             swap_pair(&mut self.target);

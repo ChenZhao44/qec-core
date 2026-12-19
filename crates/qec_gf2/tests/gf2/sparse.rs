@@ -73,21 +73,19 @@ fn syndrome_matches_dense_product() {
 #[test]
 fn sparse_rank_matches_bitmat_for_tall_wide_and_empty_shapes() {
     let mut rng = Rng::new(99);
-    for (rows, cols, wt) in [
-        (0, 0, 0),
-        (0, 10, 0),
-        (10, 0, 0),
-        (150, 20, 4),
-        (20, 150, 4),
-        (70, 70, 5),
-        (128, 64, 3),
-    ] {
-        let h = if rows == 0 || cols == 0 {
-            vec![vec![0u8; cols]; rows]
-        } else {
-            random_column_weight(&mut rng, rows, cols, wt)
-        };
+    // Explicitly test both 0x0 and 0x10 empty-row shapes via from_columns.
+    for (rows, cols) in [(0usize, 0usize), (0, 10), (10, 0)] {
+        let sparse = SparseBinaryMatrix::from_columns(rows, vec![Vec::new(); cols]).unwrap();
+        assert_eq!((sparse.rows(), sparse.cols()), (rows, cols));
+        let bm = sparse.to_bitmat();
+        assert_eq!(sparse.rank(), 0);
+        assert_eq!(sparse.rank(), bm.rank(), "shape=({rows}, {cols})");
+        assert_eq!(bm.to_sparse().unwrap(), sparse);
+    }
+    for (rows, cols, wt) in [(150, 20, 4), (20, 150, 4), (70, 70, 5), (128, 64, 3)] {
+        let h = random_column_weight(&mut rng, rows, cols, wt);
         let sparse = SparseBinaryMatrix::from_dense(&h).unwrap();
+        assert_eq!((sparse.rows(), sparse.cols()), (rows, cols));
         let bm = sparse.to_bitmat();
         assert_eq!(sparse.rank(), bm.rank(), "shape=({rows}, {cols})");
         assert_eq!(bm.to_sparse().unwrap(), sparse);
