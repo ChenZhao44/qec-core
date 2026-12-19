@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import pickle
 import sys
 from pathlib import Path
@@ -141,7 +142,19 @@ def test_dem_problem_matrices_tanner_verification_and_immutability() -> None:
     assert rebuilt == pb
     assert rebuilt.fingerprint() == pb.fingerprint()
 
-    # Defensive copies: mutating returned arrays/matrices cannot corrupt pb.
+    # Defensive copies: mutating returned arrays/matrices OR input probability buffer cannot corrupt pb.
+    raw_p = np.array([0.01, 0.02, 0.03], dtype=np.float64)
+    pb_buf = DEMProblem([[0], [0, 1], [1]], [[], [], [0]], 2, 1, probabilities=raw_p)
+    pb_mat = DEMProblem.from_matrices(h_csc, l_csc, probabilities=raw_p)
+    raw_p *= 2.0
+    raw_p[0] = float("nan")
+    assert pb_buf.probabilities is not None and np.array_equal(
+        pb_buf.probabilities, [0.01, 0.02, 0.03]
+    )
+    assert pb_mat.probabilities is not None and np.array_equal(
+        pb_mat.probabilities, [0.01, 0.02, 0.03]
+    )
+
     probs_copy = pb.probabilities
     assert probs_copy is not None
     probs_copy[0] = 0.99
@@ -175,8 +188,14 @@ def test_dem_problem_matrices_tanner_verification_and_immutability() -> None:
     assert pb.verify_correction([1, 0], [1, 0, 0], expected_observable_flips=[1]) is False
     assert pb.verify_correction([1, 0], [0, 1, 1], expected_observable_flips=[1]) is True
     assert pb.verify_support_correction([0], [0], expected_observables=[]) is True
-    assert pb.verify_support_correction([0], [1, 2], expected_observables=[0]) is True
+    assert pb.verify_support_correction([0], (j for j in [1, 2]), expected_observables=[0]) is True
     assert pb.verify_support_correction([0], [1, 2], expected_observables=[]) is False
+
+    # N1: malformed expected observable arguments always raise regardless of syndrome match.
+    with pytest.raises(ValueError):
+        pb.verify_correction([0, 1], [1, 0, 0], expected_observable_flips=[1, 1, 1, 1])
+    with pytest.raises(IndexError):
+        pb.verify_support_correction([1], [0], expected_observables=[99])
 
     # LLR weights, equality, unhashability, pickle/deepcopy.
     assert np.allclose(pb.llr_weights(), dem.llr_weights([0.01, 0.02, 0.03]))
@@ -229,6 +248,20 @@ def test_dem_problem_empty_and_validation_errors() -> None:
     with pytest.raises(IndexError):
         no_prob.syndrome([-1])
 
+    # N4: reject unordered containers for probabilities and normalize -0.0 to +0.0.
+    with pytest.raises(TypeError):
+        DEMProblem([[0], [0]], [[], []], 1, 1, probabilities={0.1, 0.2})
+    with pytest.raises(TypeError):
+        DEMProblem([[0]], [[]], 1, 1, probabilities={0: 0.1})
+    with pytest.raises(TypeError):
+        dem.parity_probability({0.1, 0.2})
+    with pytest.raises(TypeError):
+        dem.llr_weights({0.1, 0.2})
+    neg_zero = DEMProblem([[0]], [[]], 1, 1, probabilities=np.array([-0.0], dtype=np.float64))
+    assert neg_zero.probabilities is not None
+    assert math.copysign(1.0, float(neg_zero.probabilities[0])) == 1.0
+    assert math.copysign(1.0, dem.combine_xor_probability(-0.0, -0.0)) == 1.0
+
 
 def test_merge_duplicates_exact_reduction_and_fold_dem() -> None:
     # Sector A (detectors 0, 1) touches observable 0; Sector B (detectors 2, 3) is unrelated;
@@ -278,6 +311,38 @@ def test_merge_duplicates_exact_reduction_and_fold_dem() -> None:
     with pytest.raises(IndexError):
         red.lift([99])
 
+    # Greedy per-group fallback in reduce_dem: removing all candidate groups together fails
+    # pure-representative check (group {0} has no pure representative for (1, 2, 3)|(0,)),
+    # while greedy per-group removal skips {0} and still removes independent group {4}.
+    fb_cols = [
+        ((1,), ()),
+        ((1, 2, 3), ()),
+        ((2,), ()),
+        ((0, 2), ()),
+        ((1, 3), (0,)),
+        ((0,), ()),
+        ((0, 1, 2, 3), (0,)),
+        ((4,), ()),
+    ]
+    fb_pb = DEMProblem(
+        [d for d, _ in fb_cols],
+        [o for _, o in fb_cols],
+        5,
+        1,
+        probabilities=[0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08],
+    )
+    groups = dem._candidate_removable(fb_cols, 5)
+    all_cand = {d for g in groups for d in g}
+    assert all_cand == {0, 4} and not dem._project(fb_cols, all_cand, drop_empty=True)[1]
+    fb_red = dem.reduce_dem(fb_pb, sector=True)
+    assert fb_red.removed_detectors == (4,)
+    assert _brute_force_min_logical_weight(fb_pb) == _brute_force_min_logical_weight(fb_red.problem)
+    keep_dets = tuple(d for d in range(5) if d not in set(fb_red.removed_detectors))
+    orig_fb = _exact_marginal_distribution(fb_pb, keep_dets)
+    red_fb = _exact_marginal_distribution(fb_red.problem, tuple(range(len(keep_dets))))
+    for k in set(orig_fb) | set(red_fb):
+        assert red_fb.get(k, 0.0) == pytest.approx(orig_fb.get(k, 0.0), abs=1e-13)
+
     # Time folding: 4 detectors folded to slice width 2 -> detector d maps to d % 2.
     folded = dem.fold_dem(pb, 2)
     assert folded.num_detectors == 2
@@ -306,7 +371,12 @@ def test_reduce_dem_preserves_exact_distance_and_marginals_hypothesis(
     col_dets = [data.draw(st.lists(st.integers(0, nd - 1), max_size=3)) for _ in range(n)]
     col_obs = [data.draw(st.lists(st.integers(0, no - 1), max_size=no)) for _ in range(n)]
     probs = [
-        data.draw(st.floats(min_value=0.0, max_value=0.45, allow_nan=False, allow_infinity=False))
+        data.draw(
+            st.one_of(
+                st.sampled_from([0.0, 0.5, 1.0]),
+                st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+            )
+        )
         for _ in range(n)
     ]
     pb = DEMProblem(col_dets, col_obs, nd, no, probabilities=probs)
@@ -376,11 +446,12 @@ def test_stim_circuit_and_dem_roundtrip_and_reduction(tmp_path: Path) -> None:
     assert np.array_equal(priors, priors_d)
     assert np.array_equal(h_dense, pb.to_dense()[0])
 
-    # File round-trip for both .stim and .dem.
+    # File round-trip for both .stim and .dem (including explicit empty name="" and bit-exact repr export).
     stim_path = tmp_path / "surf.stim"
     stim_path.write_text(str(circuit), encoding="utf-8")
     pb_from_stim_file = DEMProblem.from_file(stim_path)
     assert pb_from_stim_file == pb
+    assert DEMProblem.from_file(stim_path, name="").name == ""
 
     dem_path = pb.write_dem(tmp_path / "surf.dem")
     pb_from_dem_file = DEMProblem.from_file(dem_path)
@@ -388,15 +459,37 @@ def test_stim_circuit_and_dem_roundtrip_and_reduction(tmp_path: Path) -> None:
     assert pb_from_dem_file.num_detectors == pb.num_detectors
     assert pb_from_dem_file.num_observables == pb.num_observables
 
+    exact_dem_path = pb.write_dem(tmp_path / "surf_exact.dem", preserve_dem_text=False)
+    assert DEMProblem.from_file(exact_dem_path) == pb
+
     # Exact sector reduction drops the X-detector sector on a Z-memory surface code!
     red = dem.reduce_dem(pb, sector=True)
     assert red.problem.num_detectors < pb.num_detectors
     assert red.problem.num_mechanisms < pb.num_mechanisms
 
-    # Shortest graphlike error from Stim circuit verifies as a logical on pb!
-    # Also verify write_dem preserves trailing unused detectors/observables.
-    pb_sparse_unused = DEMProblem([[0]], [[]], 5, 3, probabilities=[0.01])
+    # Shortest graphlike error from Stim circuit maps to a valid logical support on pb.
+    sig_to_col = {
+        (ds, os_): j for j, (ds, os_) in enumerate(zip(pb.col_dets, pb.col_obs, strict=True))
+    }
+    graphlike = circuit.shortest_graphlike_error()
+    support: list[int] = []
+    for err in graphlike:
+        ds: set[int] = set()
+        os_: set[int] = set()
+        for t in err.dem_error_terms:
+            target = t.dem_target
+            if target.is_relative_detector_id():
+                ds.symmetric_difference_update((target.val,))
+            elif target.is_logical_observable_id():
+                os_.symmetric_difference_update((target.val,))
+        support.append(sig_to_col[(tuple(sorted(ds)), tuple(sorted(os_)))])
+    assert len(support) == 3
+    assert pb.is_logical(support)
+
+    # write_dem preserves trailing unused detectors/observables and normalizes -0.0.
+    pb_sparse_unused = DEMProblem([[0]], [[]], 5, 3, probabilities=[-0.0])
     out = pb_sparse_unused.write_dem(tmp_path / "unused.dem")
+    assert "error(-0.0)" not in out.read_text(encoding="utf-8")
     reloaded = DEMProblem.from_file(out)
     assert reloaded == pb_sparse_unused
 

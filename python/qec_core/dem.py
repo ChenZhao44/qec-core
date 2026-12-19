@@ -19,7 +19,7 @@ import hashlib
 import math
 import operator
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, SupportsIndex, overload
@@ -77,12 +77,14 @@ def _strict_probability(value: Any, name: str = "probability") -> float:
     p = float(value)
     if not math.isfinite(p) or p < 0.0 or p > 1.0:
         raise ValueError(f"{name} must be finite and in [0, 1], got {value!r}")
-    return p
+    return p + 0.0
 
 
 def _validate_probabilities(probabilities: Any, expected_len: int) -> NDArray[np.float64]:
-    if isinstance(probabilities, (str, bytes)):
-        raise TypeError("probabilities must be a 1D sequence of real numbers")
+    if isinstance(probabilities, (str, bytes)) or not isinstance(
+        probabilities, (Sequence, np.ndarray)
+    ):
+        raise TypeError("probabilities must be an ordered 1D sequence or ndarray of real numbers")
     if isinstance(probabilities, np.ndarray):
         if probabilities.ndim != 1:
             raise ValueError(f"probabilities must be 1D, got shape {probabilities.shape}")
@@ -98,22 +100,28 @@ def _validate_probabilities(probabilities: Any, expected_len: int) -> NDArray[np
         if np.issubdtype(probabilities.dtype, np.floating) or np.issubdtype(
             probabilities.dtype, np.integer
         ):
-            arr = np.asarray(probabilities, dtype=np.float64)
+            arr = np.array(probabilities, dtype=np.float64, copy=True)
             if arr.size > 0 and (
                 not np.all(np.isfinite(arr)) or bool(np.any((arr < 0.0) | (arr > 1.0)))
             ):
                 raise ValueError("probabilities must be finite and in [0, 1]")
-            return np.ascontiguousarray(arr, dtype=np.float64)
+            arr += 0.0
+            arr.setflags(write=False)
+            return arr
         # Object or non-numeric ndarray: validate element-by-element.
         vals = [_strict_probability(x, "probability") for x in probabilities.tolist()]
-        return np.asarray(vals, dtype=np.float64)
+        arr = np.asarray(vals, dtype=np.float64)
+        arr.setflags(write=False)
+        return arr
 
     vals = [_strict_probability(x, "probability") for x in probabilities]
     if len(vals) != expected_len:
         raise ValueError(
             f"probabilities length {len(vals)} does not match num_mechanisms {expected_len}"
         )
-    return np.asarray(vals, dtype=np.float64)
+    arr = np.asarray(vals, dtype=np.float64)
+    arr.setflags(write=False)
+    return arr
 
 
 def _mod2_indices(indices: Any, limit: int, name: str) -> tuple[int, ...]:
@@ -156,20 +164,25 @@ def combine_xor_probability(p1: float, p2: float) -> float:
 
 
 def parity_probability(probabilities: Iterable[float]) -> float:
-    """Probability that an odd number of independent Bernoulli events occur."""
-    if isinstance(probabilities, (str, bytes)):
-        raise TypeError("probabilities must be an iterable of real numbers")
+    """Probability that an odd number of independent Bernoulli events occur.
+
+    Uses the symmetric recurrence ``q = p * (1 - q) + (1 - p) * q``, which is
+    better conditioned near ``p = 1`` than ``p + (1 - 2 * p) * q`` (mathematically
+    identical; may differ by at most ~1 ULP in float64).
+    """
+    if isinstance(probabilities, (str, bytes, set, frozenset, Mapping)):
+        raise TypeError("probabilities must be an ordered iterable of real numbers")
     q = 0.0
     for raw in probabilities:
         p = _strict_probability(raw, "probability")
         q = p * (1.0 - q) + (1.0 - p) * q
-    return q
+    return q + 0.0
 
 
 def llr_weights(probabilities: Any) -> NDArray[np.float64]:
     """Log-likelihood ratios ``log((1 - p) / p)`` for independent probabilities in ``(0, 1)``."""
-    if isinstance(probabilities, (str, bytes)):
-        raise TypeError("probabilities must be a 1D sequence of probabilities")
+    if isinstance(probabilities, (str, bytes, set, frozenset, Mapping)):
+        raise TypeError("probabilities must be an ordered 1D sequence of probabilities")
     if isinstance(probabilities, np.ndarray):
         arr = _validate_probabilities(
             probabilities, probabilities.shape[0] if probabilities.ndim == 1 else -1
@@ -187,10 +200,11 @@ class DEMProblem:
 
     Columns ``0 .. num_mechanisms - 1`` are independent fault mechanisms. Column ``j``
     triggers detectors ``col_dets[j]`` and flips logical observables ``col_obs[j]``
-    modulo 2, with optional independent probability ``probabilities[j]``.
+    modulo 2 (repeated indices within a column cancel mod 2, matching GF(2) and
+    Stim), with optional independent probability ``probabilities[j]``.
 
-    Internal structures are stored immutably so callers cannot invalidate cached
-    sparse views or invariants.
+    Internal structures (including input probability arrays) are defensively copied
+    and stored immutably so callers cannot invalidate cached sparse views or invariants.
     """
 
     def __init__(
@@ -392,7 +406,7 @@ class DEMProblem:
             allow_decomposed=allow_decomposed,
             merge_duplicates=merge_duplicates,
             drop_zero_probability=drop_zero_probability,
-            name=name or p.stem,
+            name=name if name is not None else p.stem,
         )
 
     # ------------------------------------------------------------------ properties
@@ -558,7 +572,11 @@ class DEMProblem:
         return not s and bool(f)
 
     def eval_error(self, error: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
-        """Evaluate binary error vector ``e`` returning ``(H e mod 2, L e mod 2)``."""
+        """Evaluate binary error vector ``e`` returning ``(H e mod 2, L e mod 2)``.
+
+        Entries follow :mod:`qec_core.gf2` input conventions (booleans, integers, or
+        exact finite integral floats reduced modulo 2 via ``x & 1``).
+        """
         e = _binary_vector_1d(error, self.num_mechanisms, "error")
         h_csc, l_csc = self._build_csc_pair()
         if self.num_mechanisms == 0:
@@ -581,16 +599,22 @@ class DEMProblem:
         """Check whether binary ``correction`` satisfies ``H @ correction == syndrome (mod 2)``.
 
         When ``expected_observable_flips`` is supplied, also checks
-        ``L @ correction == expected_observable_flips (mod 2)``.
+        ``L @ correction == expected_observable_flips (mod 2)``. All vector inputs
+        are validated upfront using :mod:`qec_core.gf2` binary conventions (booleans,
+        integers, or exact finite integral floats reduced modulo 2).
         """
         target_s = _binary_vector_1d(syndrome, self._num_detectors, "syndrome")
+        target_l = (
+            None
+            if expected_observable_flips is None
+            else _binary_vector_1d(
+                expected_observable_flips, self._num_observables, "expected_observable_flips"
+            )
+        )
         actual_s, actual_l = self.eval_error(correction)
         if not bool(np.array_equal(actual_s, target_s)):
             return False
-        if expected_observable_flips is not None:
-            target_l = _binary_vector_1d(
-                expected_observable_flips, self._num_observables, "expected_observable_flips"
-            )
+        if target_l is not None:
             return bool(np.array_equal(actual_l, target_l))
         return True
 
@@ -601,21 +625,30 @@ class DEMProblem:
         *,
         expected_observables: Iterable[int] | None = None,
     ) -> bool:
-        """Index-support counterpart of :meth:`verify_correction`."""
+        """Index-support counterpart of :meth:`verify_correction` (all indices reduced mod 2)."""
         target_s = _mod2_indices(syndrome_detectors, self._num_detectors, "detector index")
-        if self.syndrome(support) != target_s:
+        target_l = (
+            None
+            if expected_observables is None
+            else _mod2_indices(expected_observables, self._num_observables, "observable index")
+        )
+        sup = _mod2_indices(support, self.num_mechanisms, "mechanism index")
+        if self.syndrome(sup) != target_s:
             return False
-        if expected_observables is not None:
-            target_l = _mod2_indices(
-                expected_observables, self._num_observables, "observable index"
-            )
-            return self.observable_flips(support) == target_l
+        if target_l is not None:
+            return self.observable_flips(sup) == target_l
         return True
 
     # ------------------------------------------------------------------ serialization & identity
 
     def fingerprint(self) -> str:
-        """Canonical SHA-256 topology fingerprint (``qecdist-dem-v1`` compatible)."""
+        """Canonical SHA-256 topology fingerprint (``qecdist-dem-v1`` format).
+
+        Matches ``qecdist.circuit.DEMProblem.fingerprint`` byte-for-byte whenever
+        column index lists are already deduplicated (note that ``DEMProblem`` reduces
+        repeated indices within a column modulo 2, whereas legacy ``qecdist``
+        deduplicates with ``set``).
+        """
         h = hashlib.sha256(
             f"qecdist-dem-v1:{self.num_mechanisms}:{self._num_detectors}:"
             f"{self._num_observables}:".encode()
@@ -629,10 +662,18 @@ class DEMProblem:
         path: str | os.PathLike[str],
         *,
         default_probability: float = 0.001,
+        preserve_dem_text: bool = True,
     ) -> Path:
-        """Write a flat Stim ``.dem`` file preserving mechanisms, order, and dimensions."""
+        """Write a flat Stim ``.dem`` file preserving mechanisms, order, and dimensions.
+
+        When ``preserve_dem_text=True`` (default) and ``self.dem_text`` is present,
+        writes the original flattened Stim DEM text verbatim (preserving detector
+        coordinates and Stim's float formatting, which may differ by ~1 ULP on reload).
+        Pass ``preserve_dem_text=False`` to regenerate from structured columns with
+        full-precision ``repr`` probabilities for bit-exact float64 round-trips.
+        """
         p = Path(path)
-        if self._dem_text is not None:
+        if preserve_dem_text and self._dem_text is not None:
             text = self._dem_text if self._dem_text.endswith("\n") else self._dem_text + "\n"
             p.write_text(text, encoding="utf-8")
             return p
