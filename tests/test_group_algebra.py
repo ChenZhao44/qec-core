@@ -1,0 +1,289 @@
+from __future__ import annotations
+
+import pickle
+
+import numpy as np
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from qec_core import (
+    CSSCode,
+    CyclicLift,
+    CyclicParityCheck,
+    FiniteGroup,
+    GroupAlgebraParityCheck,
+    SparseParityCheck,
+    _core,
+)
+
+
+def _dihedral_table(n: int) -> np.ndarray:
+    order = 2 * n
+    tbl = np.zeros((order, order), dtype=np.int64)
+    for i in range(order):
+        si, ai = i >= n, i % n
+        for j in range(order):
+            sj, aj = j >= n, j % n
+            s = si ^ sj
+            a = (aj - ai) % n if sj else (ai + aj) % n
+            tbl[i, j] = (n + a) if s else a
+    return tbl
+
+
+def _dense_group_algebra_oracle(
+    mul_table: np.ndarray,
+    block_shape: tuple[int, int],
+    blocks: list[tuple[int, int, str, list[int]]],
+) -> np.ndarray:
+    n = int(mul_table.shape[0])
+    br, bc = block_shape
+    mat = np.zeros((br * n, bc * n), dtype=np.uint8)
+    idx = np.arange(n)
+    for row, col, side, elems in blocks:
+        for g in elems:
+            r_idx = mul_table[g, idx] if side.lower() in ("l", "left") else mul_table[idx, g]
+            mat[row * n + r_idx, col * n + idx] ^= 1
+    return mat
+
+
+def test_finite_group_api_and_pickle_and_errors() -> None:
+    c6 = FiniteGroup.cyclic(6)
+    a6 = FiniteGroup.abelian([6])
+    assert c6 == a6
+    assert c6.order == 6
+    assert c6.moduli == [6]
+    assert c6.is_abelian
+
+    d6 = FiniteGroup.from_mul_table(_dihedral_table(6))
+    assert d6.order == 12
+    assert d6.moduli is None
+    assert not d6.is_abelian
+    assert len(d6.conjugacy_classes()) == 6
+    assert d6.pow(1, -1) == 5
+    assert d6.pow(1, -(1 << 63)) == d6.pow(1, (-(1 << 63)) % 6)
+    assert d6.element_order(1) == 6
+    assert d6.element_order(6) == 2
+
+    # Normal subgroups & quotient
+    normals = d6.normal_subgroups()
+    assert [0] in normals
+    assert [0, 3] in normals
+    assert d6.is_normal_subgroup([0, 3])
+    assert not d6.is_normal_subgroup([0, 6])
+    assert not d6.is_normal_subgroup([0, 99])
+    assert not d6.is_normal_subgroup([-1, 0])
+
+    q, proj = d6.quotient([0, 3])
+    assert isinstance(q, FiniteGroup)
+    assert q.order == 6
+    assert int(proj[0]) == 0
+    tbl = d6.to_mul_table()
+    assert tbl.dtype == np.uint32
+    for a in range(12):
+        for b in range(12):
+            assert int(proj[tbl[a, b]]) == q.mul(int(proj[a]), int(proj[b]))
+
+    # Limit never truncates
+    with pytest.raises(ValueError):
+        d6.normal_subgroups(limit=2)
+
+    # Pickle round-trip for both Abelian and Table representations
+    for g in (FiniteGroup.abelian([4, 6]), d6):
+        restored = pickle.loads(pickle.dumps(g))
+        assert type(restored) is FiniteGroup
+        assert restored == g
+
+    # Strict validation errors
+    with pytest.raises(TypeError):
+        FiniteGroup()
+    with pytest.raises(TypeError):
+        FiniteGroup.cyclic(True)
+    with pytest.raises(TypeError):
+        FiniteGroup.from_mul_table(np.array([[False]], dtype=bool))
+    with pytest.raises(TypeError):
+        FiniteGroup.from_mul_table(np.array([[0.0]], dtype=np.float64))
+    with pytest.raises(ValueError):
+        FiniteGroup.from_mul_table(np.array([0, 1], dtype=np.int64))
+    with pytest.raises(IndexError):
+        d6.mul(12, 0)
+    with pytest.raises(TypeError):
+        d6.pow(1, True)
+    with pytest.raises(MemoryError):
+        FiniteGroup.abelian([100_000, 100_000]).conjugacy_classes()
+
+
+def test_group_algebra_two_block_gross_sign_pin_and_from_matrix() -> None:
+    # Gross code [[144, 12, 12]]: l=12, m=6, A = x^3 + y + y^2, B = y^3 + x + x^2
+    ell, m = 12, 6
+    ab = FiniteGroup.abelian([ell, m])
+    idx = lambda px, py: (px % ell) * m + (py % m)  # noqa: E731
+    a_neg = [ab.inv(idx(3, 0)), ab.inv(idx(0, 1)), ab.inv(idx(0, 2))]
+    b_neg = [ab.inv(idx(0, 3)), ab.inv(idx(1, 0)), ab.inv(idx(2, 0))]
+    hx, hz = GroupAlgebraParityCheck.two_block(ab, a_neg, b_neg)
+    assert isinstance(hx, GroupAlgebraParityCheck)
+    assert isinstance(hx.group, FiniteGroup)
+    assert hx.shape == (72, 144)
+    assert hx.block_shape == (1, 2)
+
+    # Verify CSS orthogonality via CSSCode
+    css = CSSCode(hx.to_scipy_csr(), hz.to_scipy_csr())
+    assert css.n == 144
+    assert css.k == 12
+
+    # Sign pin vs bivariate_bicycle shift matrix S[i, i+1] = 1
+    n = ell * m
+    bb_hx = np.zeros((n, 2 * n), dtype=np.uint8)
+    for r in range(n):
+        rx, ry = divmod(r, m)
+        for px, py in [(3, 0), (0, 1), (0, 2)]:
+            bb_hx[r, ((rx + px) % ell) * m + ((ry + py) % m)] ^= 1
+        for px, py in [(0, 3), (1, 0), (2, 0)]:
+            bb_hx[r, n + ((rx + px) % ell) * m + ((ry + py) % m)] ^= 1
+    assert np.array_equal(hx.to_dense(), bb_hx)
+
+    # Cyclic lift with u = xy (order 12) is monomial; u = x is non-monomial
+    lift_x = hx.to_cyclic(idx(1, 0), cosets="left")
+    assert isinstance(lift_x, CyclicLift)
+    assert isinstance(lift_x.check, CyclicParityCheck)
+    assert not lift_x.monomial
+
+    lift_xy = hx.to_cyclic(idx(1, 1), cosets="left")
+    assert lift_xy.check.lift == 12
+    assert lift_xy.monomial
+    assert np.array_equal(
+        lift_xy.check.to_dense(),
+        hx.to_dense()[np.ix_(lift_xy.check_perm, lift_xy.variable_perm)],
+    )
+
+    lift_hz = hz.to_cyclic_with_variable_generators(lift_xy.variable_generators, lift_xy.cosets)
+    assert np.array_equal(lift_hz.variable_perm, lift_xy.variable_perm)
+    assert np.array_equal(
+        lift_hz.check.to_dense(),
+        hz.to_dense()[np.ix_(lift_hz.check_perm, lift_hz.variable_perm)],
+    )
+
+    # from_matrix round-trip & perturbation rejection
+    hx_re = GroupAlgebraParityCheck.from_matrix(hx.to_scipy(), group=ab, sides="LR")
+    assert hx_re == hx
+    hx_re2 = GroupAlgebraParityCheck.from_matrix(hx.to_sparse(), group=ab, sides=["L", "R"])
+    assert hx_re2 == hx
+    bad = hx.to_dense()
+    bad[0, 0] ^= 1
+    with pytest.raises(ValueError):
+        GroupAlgebraParityCheck.from_matrix(bad, group=ab, sides="LR")
+
+    # Pickle round-trip
+    hx_unp = pickle.loads(pickle.dumps(hx))
+    assert type(hx_unp) is GroupAlgebraParityCheck
+    assert hx_unp == hx
+    assert hx_unp.group == ab
+
+    # Sparse structural queries work via .to_sparse()
+    sp_hx = hx.to_sparse()
+    assert isinstance(sp_hx, SparseParityCheck)
+    assert sp_hx.girth() == 6
+
+
+def test_d6_non_central_cyclic_lift_and_quotient() -> None:
+    d6 = FiniteGroup.from_mul_table(_dihedral_table(6))
+    r, s, sr = 1, 6, 7
+    rs = d6.mul(r, s)
+    hx, hz = GroupAlgebraParityCheck.two_block(d6, [0, s, rs], [s, sr])
+    lift_x = hx.to_cyclic(r, cosets="left")
+    assert lift_x.check.lift == 6
+    assert np.array_equal(
+        lift_x.check.to_dense(),
+        hx.to_dense()[np.ix_(lift_x.check_perm, lift_x.variable_perm)],
+    )
+    lift_z = hz.to_cyclic_with_variable_generators(lift_x.variable_generators, lift_x.cosets)
+    assert np.array_equal(lift_z.variable_perm, lift_x.variable_perm)
+    assert np.array_equal(
+        lift_z.check.to_dense(),
+        hz.to_dense()[np.ix_(lift_z.check_perm, lift_z.variable_perm)],
+    )
+
+    # Quotient intertwining on D6 mod Z(D6)
+    q_hx, proj = hx.quotient([0, 3])
+    assert q_hx.group.order == 6
+    n, qn = 12, 6
+    phi_c = np.zeros((2 * n, 2 * qn), dtype=np.uint8)
+    for j in range(2):
+        for c in range(n):
+            phi_c[j * n + c, j * qn + int(proj[c])] = 1
+    phi_r = np.zeros((n, qn), dtype=np.uint8)
+    for row_g in range(n):
+        phi_r[row_g, int(proj[row_g])] = 1
+    assert np.array_equal((hx.to_dense() @ phi_c) % 2, (phi_r @ q_hx.to_dense()) % 2)
+
+    # Non-normal subgroup rejected
+    with pytest.raises(ValueError):
+        hx.quotient([0, s])
+
+    # Raw _core class equality still works
+    raw = _core.GroupAlgebraParityCheck(d6, (1, 2), hx.blocks)
+    assert raw == hx
+
+
+_D4_TABLE = _dihedral_table(4)
+_D4 = FiniteGroup.from_mul_table(_D4_TABLE)
+_D4_NORMALS = _D4.normal_subgroups()
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    br=st.integers(min_value=1, max_value=2),
+    bc=st.integers(min_value=1, max_value=3),
+    data=st.data(),
+)
+def test_hypothesis_oracle_transpose_cyclic_and_quotient(
+    br: int, bc: int, data: st.DataObject
+) -> None:
+    n = _D4.order
+    blocks: list[tuple[int, int, str, list[int]]] = []
+    sides_grid: list[list[str]] = []
+    for i in range(br):
+        srow: list[str] = []
+        for j in range(bc):
+            side = data.draw(st.sampled_from(["L", "R"]))
+            srow.append(side)
+            elems = data.draw(st.lists(st.integers(0, n - 1), min_size=0, max_size=3))
+            blocks.append((i, j, side, elems))
+        sides_grid.append(srow)
+
+    ga = GroupAlgebraParityCheck(_D4, (br, bc), blocks)
+    oracle = _dense_group_algebra_oracle(_D4_TABLE, (br, bc), blocks)
+    assert np.array_equal(ga.to_dense(), oracle)
+
+    # Transpose
+    assert np.array_equal(ga.transpose().to_dense(), oracle.T)
+
+    # from_matrix round-trip
+    re = GroupAlgebraParityCheck.from_matrix(oracle, group=_D4, sides=sides_grid)
+    assert np.array_equal(re.to_dense(), oracle)
+
+    # to_cyclic exact permutation property whenever admissible
+    gen = data.draw(st.integers(0, n - 1))
+    cosets = data.draw(st.sampled_from(["left", "right"]))
+    try:
+        lift = ga.to_cyclic(gen, cosets=cosets)
+    except ValueError:
+        pass
+    else:
+        assert np.array_equal(
+            lift.check.to_dense(),
+            oracle[np.ix_(lift.check_perm, lift.variable_perm)],
+        )
+
+    # Quotient intertwining H @ Phi_c == Phi_r @ H_bar
+    normal = data.draw(st.sampled_from(_D4_NORMALS))
+    qmat, proj = ga.quotient(normal)
+    qn = qmat.group.order
+    phi_c = np.zeros((bc * n, bc * qn), dtype=np.uint8)
+    for j in range(bc):
+        for c in range(n):
+            phi_c[j * n + c, j * qn + int(proj[c])] = 1
+    phi_r = np.zeros((br * n, br * qn), dtype=np.uint8)
+    for i in range(br):
+        for r_g in range(n):
+            phi_r[i * n + r_g, i * qn + int(proj[r_g])] = 1
+    assert np.array_equal((oracle @ phi_c) % 2, (phi_r @ qmat.to_dense()) % 2)

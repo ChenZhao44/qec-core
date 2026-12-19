@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import operator
-from typing import Any, SupportsIndex, TypeVar, cast
+from typing import Any, NamedTuple, SupportsIndex, TypeVar, cast
 
 import numpy as np
 import scipy.sparse as sp
@@ -12,12 +12,17 @@ from numpy.typing import NDArray
 from . import _core, gf2
 
 __all__ = [
+    "CyclicLift",
     "CyclicParityCheck",
+    "FiniteGroup",
+    "GroupAlgebraParityCheck",
     "SparseParityCheck",
 ]
 
 _S = TypeVar("_S", bound="SparseParityCheck")
 _C = TypeVar("_C", bound="CyclicParityCheck")
+_F = TypeVar("_F", bound="FiniteGroup")
+_G = TypeVar("_G", bound="GroupAlgebraParityCheck")
 
 
 def _shape2(mat: sp.csr_matrix) -> tuple[int, int]:
@@ -159,9 +164,27 @@ class CyclicParityCheck(_core.CyclicParityCheck):
     repeated shifts cancel mod 2.
     """
 
+    def __new__(
+        cls: type[_C],
+        blocks: Any = None,
+        lift: Any = None,
+        *,
+        _inner: _core.CyclicParityCheck | None = None,
+    ) -> _C:
+        if _inner is not None:
+            return cast(_C, super().__new__(cls, _inner=_inner))
+        return cast(_C, super().__new__(cls, blocks, lift))
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # Cooperative no-op so subclasses can call ``super().__init__(*args, **kwargs)``.
         pass
+
+    @classmethod
+    def _from_inner(cls: type[_C], raw: _core.CyclicParityCheck) -> _C:
+        obj = cast(_C, cls.__new__(cls, _inner=raw))
+        if cls.__init__ is not CyclicParityCheck.__init__:
+            obj.__init__(raw.blocks, raw.lift)
+        return obj
 
     @classmethod
     def from_matrix(cls: type[_C], h: Any, *, lift: SupportsIndex) -> _C:
@@ -227,3 +250,193 @@ class CyclicParityCheck(_core.CyclicParityCheck):
     def to_dense(self) -> NDArray[np.uint8]:
         """Expand to a contiguous 2D binary ``numpy.ndarray`` (``uint8``)."""
         return self.to_sparse().to_dense()
+
+
+class CyclicLift(NamedTuple):
+    """Result of lifting a :class:`GroupAlgebraParityCheck` into a :class:`CyclicParityCheck`.
+
+    Permutations use the NumPy gather convention:
+    ``H_lifted == H_orig[np.ix_(check_perm, variable_perm)]``.
+    """
+
+    check: CyclicParityCheck
+    check_perm: NDArray[np.int64]
+    variable_perm: NDArray[np.int64]
+    check_generators: list[int]
+    variable_generators: list[int]
+    cosets: str
+    monomial: bool
+
+
+class FiniteGroup(_core.FiniteGroup):
+    """Finite group of order ``n >= 1`` with elements ``0..n`` and identity at ``0``.
+
+    Use :meth:`cyclic`, :meth:`abelian`, or :meth:`from_mul_table` to construct.
+    ``==`` is structural (an ``abelian`` representation and a ``table`` representation
+    compare unequal even when isomorphic).
+    """
+
+    def __new__(
+        cls: type[_F],
+        *,
+        _inner: _core.FiniteGroup | None = None,
+    ) -> _F:
+        return cast(_F, super().__new__(cls, _inner=_inner))
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    @classmethod
+    def _from_inner(cls: type[_F], raw: _core.FiniteGroup) -> _F:
+        return cast(_F, cls.__new__(cls, _inner=raw))
+
+    @classmethod
+    def from_mul_table(cls: type[_F], mul_table: Any) -> _F:
+        """Build from a 2D integer Cayley table ``mul_table[a, b] = a * b`` (identity at 0)."""
+        arr = np.asarray(mul_table)
+        if arr.dtype == np.bool_:
+            raise TypeError("mul_table must have integer dtype, not bool")
+        if arr.dtype == object:
+            raise TypeError("mul_table must have integer dtype, not object")
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise TypeError(f"mul_table must have integer dtype, got {arr.dtype}")
+        if arr.ndim != 2:
+            raise ValueError(f"mul_table must be 2D, got shape {arr.shape}")
+        return cast(_F, super().from_mul_table(np.ascontiguousarray(arr)))
+
+    def quotient(self, normal: Any) -> tuple[FiniteGroup, NDArray[np.int64]]:
+        """Form the quotient group ``G / N`` and canonical projection ``G -> G/N``."""
+        raw_q, proj = super().quotient(normal)
+        return FiniteGroup._from_inner(raw_q), proj
+
+
+def _normalize_sides(sides: Any, block_rows: int, block_cols: int) -> list[list[str]]:
+    if isinstance(sides, str):
+        if len(sides) != block_cols:
+            raise ValueError(
+                f"1D sides string has length {len(sides)}, expected block_cols={block_cols}"
+            )
+        return [list(sides) for _ in range(block_rows)]
+    seq = list(sides)
+    if seq and all(isinstance(x, str) and x.lower() in ("l", "r", "left", "right") for x in seq):
+        if block_cols == 1 and len(seq) == block_rows:
+            return [[x] for x in seq]
+        if len(seq) == block_cols:
+            return [list(seq) for _ in range(block_rows)]
+    return seq
+
+
+class GroupAlgebraParityCheck(_core.GroupAlgebraParityCheck):
+    """Algebraic description of a block parity-check matrix over ``F_2[G]``.
+
+    Action conventions (column-vector action, matching ``qec-codes``):
+    - ``"L"`` / ``"left"``: ``L(g)`` has ``M[g * c, c] = 1``.
+    - ``"R"`` / ``"right"``: ``R(g)`` has ``M[c * g, c] = 1``.
+    """
+
+    def __new__(
+        cls: type[_G],
+        group: _core.FiniteGroup | None = None,
+        block_shape: Any = None,
+        blocks: Any = None,
+        *,
+        _inner: _core.GroupAlgebraParityCheck | None = None,
+    ) -> _G:
+        if _inner is not None:
+            return cast(_G, super().__new__(cls, _inner=_inner))
+        return cast(_G, super().__new__(cls, group, block_shape, blocks))
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    @classmethod
+    def _from_inner(cls: type[_G], raw: _core.GroupAlgebraParityCheck) -> _G:
+        obj = cast(_G, cls.__new__(cls, _inner=raw))
+        if cls.__init__ is not GroupAlgebraParityCheck.__init__:
+            obj.__init__(FiniteGroup._from_inner(raw.group), raw.block_shape, raw.blocks)
+        return obj
+
+    @classmethod
+    def from_matrix(
+        cls: type[_G],
+        h: Any,
+        *,
+        group: _core.FiniteGroup,
+        sides: Any,
+    ) -> _G:
+        """Import and verify a dense, sparse, or ``SparseParityCheck`` matrix over ``group``.
+
+        ``sides`` may be a 2D ``(block_rows, block_cols)`` grid of ``"L"``/``"R"`` entries,
+        or a 1D length-``block_cols`` string/sequence (e.g. ``"LR"``) broadcast across rows.
+        """
+        sp_h = h if isinstance(h, SparseParityCheck) else SparseParityCheck.from_matrix(h)
+        order = group.order
+        m, n = sp_h.shape
+        if m == 0 or n == 0 or m % order != 0 or n % order != 0:
+            raise ValueError(
+                f"matrix shape {(m, n)} must be positive multiples of group order {order}"
+            )
+        norm_sides = _normalize_sides(sides, m // order, n // order)
+        return cast(_G, cls.from_sparse(sp_h, group, norm_sides))
+
+    @property
+    def group(self) -> FiniteGroup:
+        return FiniteGroup._from_inner(super().group)
+
+    def transpose(self: _G) -> _G:
+        return type(self)._from_inner(super().transpose())
+
+    def to_sparse(self) -> SparseParityCheck:
+        """Materialize an explicit :class:`SparseParityCheck`."""
+        return SparseParityCheck._from_inner(super().to_sparse())
+
+    def to_scipy(self) -> sp.csr_matrix:
+        """Expand to a canonical binary ``scipy.sparse.csr_matrix`` (``uint8``)."""
+        return self.to_sparse().to_scipy_csr()
+
+    def to_scipy_csr(self) -> sp.csr_matrix:
+        """Expand to a canonical binary ``scipy.sparse.csr_matrix`` (``uint8``)."""
+        return self.to_sparse().to_scipy_csr()
+
+    def to_scipy_csc(self) -> sp.csc_matrix:
+        """Expand to a canonical binary ``scipy.sparse.csc_matrix`` (``uint8``)."""
+        return self.to_sparse().to_scipy_csc()
+
+    def to_dense(self) -> NDArray[np.uint8]:
+        """Expand to a contiguous 2D binary ``numpy.ndarray`` (``uint8``)."""
+        return self.to_sparse().to_dense()
+
+    def quotient(self: _G, normal: Any) -> tuple[_G, NDArray[np.int64]]:
+        """Reduce modulo a normal subgroup ``N <= G``, returning ``(H_bar, proj)``."""
+        raw_q, proj = super().quotient(normal)
+        return type(self)._from_inner(raw_q), proj
+
+    def to_cyclic(self, generator: SupportsIndex, cosets: str = "left") -> CyclicLift:
+        """Lift into a block-circulant :class:`CyclicParityCheck` via label propagation."""
+        raw_chk, cperm, vperm, cgens, vgens, cside, mono = super().to_cyclic(generator, cosets)
+        return CyclicLift(
+            check=CyclicParityCheck._from_inner(raw_chk),
+            check_perm=cperm,
+            variable_perm=vperm,
+            check_generators=cgens,
+            variable_generators=vgens,
+            cosets=cside,
+            monomial=mono,
+        )
+
+    def to_cyclic_with_variable_generators(
+        self, variable_generators: Any, cosets: str = "left"
+    ) -> CyclicLift:
+        """Lift into a :class:`CyclicParityCheck` with pinned per-block-column generators."""
+        raw_chk, cperm, vperm, cgens, vgens, cside, mono = (
+            super().to_cyclic_with_variable_generators(variable_generators, cosets)
+        )
+        return CyclicLift(
+            check=CyclicParityCheck._from_inner(raw_chk),
+            check_perm=cperm,
+            variable_perm=vperm,
+            check_generators=cgens,
+            variable_generators=vgens,
+            cosets=cside,
+            monomial=mono,
+        )
