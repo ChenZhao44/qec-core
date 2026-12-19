@@ -68,6 +68,12 @@ def test_steane_and_toric_operations(monkeypatch: pytest.MonkeyPatch, use_rust: 
     assert lx.shape == (1, 7)
     assert lz.shape == (1, 7)
     assert np.array_equal((lx @ lz.T) % 2, np.eye(1, dtype=np.uint8))
+    lx_csr, lz_csr = gf2.css_logicals_csr(sp.csr_matrix(h), sp.csr_matrix(h))
+    assert np.array_equal(lx_csr.toarray(), lx)
+    assert np.array_equal(lz_csr.toarray(), lz)
+    assert lx_csr.dtype == np.uint8 and lz_csr.dtype == np.uint8
+    assert lx_csr.has_sorted_indices and lx_csr.has_canonical_format
+    assert lz_csr.has_sorted_indices and lz_csr.has_canonical_format
 
     hx, hz = _toric_l2()
     lx, lz = gf2.css_logicals(hx, hz)
@@ -76,6 +82,9 @@ def test_steane_and_toric_operations(monkeypatch: pytest.MonkeyPatch, use_rust: 
     assert not np.any((lx.astype(int) @ hz.astype(int).T) % 2)
     assert not np.any((lz.astype(int) @ hx.astype(int).T) % 2)
     assert np.array_equal((lx.astype(int) @ lz.astype(int).T) % 2, np.eye(2, dtype=np.uint8))
+    lx_csr, lz_csr = gf2.css_logicals_csr(hx, hz)
+    assert np.array_equal(lx_csr.toarray(), lx)
+    assert np.array_equal(lz_csr.toarray(), lz)
 
 
 @pytest.mark.parametrize("use_rust", [True, False])
@@ -161,6 +170,16 @@ def test_empty_and_edge_shapes(monkeypatch: pytest.MonkeyPatch, use_rust: bool) 
     assert lx.shape == (0, 4)
     assert lz.shape == (0, 4)
     assert lx is not lz
+    lx_c, lz_c = gf2.css_logicals_csr(np.eye(4, dtype=np.uint8), np.zeros((0, 4), dtype=np.uint8))
+    assert lx_c.shape == (0, 4) and lz_c.shape == (0, 4) and lx_c is not lz_c
+
+    # Zero-qubit CSS code (n = 0).
+    lx0, lz0 = gf2.css_logicals(np.zeros((0, 0), dtype=np.uint8), np.zeros((0, 0), dtype=np.uint8))
+    assert lx0.shape == (0, 0) and lz0.shape == (0, 0) and lx0 is not lz0
+    lx0_c, lz0_c = gf2.css_logicals_csr(
+        np.zeros((0, 0), dtype=np.uint8), np.zeros((0, 0), dtype=np.uint8)
+    )
+    assert lx0_c.shape == (0, 0) and lz0_c.shape == (0, 0) and lx0_c is not lz0_c
 
     # Full-logical CSS code (k = n): Hx and Hz both empty.
     lx_full, lz_full = gf2.css_logicals(
@@ -172,6 +191,11 @@ def test_empty_and_edge_shapes(monkeypatch: pytest.MonkeyPatch, use_rust: bool) 
         (lx_full.astype(np.int64) @ lz_full.astype(np.int64).T) % 2,
         np.eye(5, dtype=np.uint8),
     )
+    lx_fc, lz_fc = gf2.css_logicals_csr(
+        np.zeros((0, 5), dtype=np.uint8), np.zeros((0, 5), dtype=np.uint8)
+    )
+    assert np.array_equal(lx_fc.toarray(), lx_full)
+    assert np.array_equal(lz_fc.toarray(), lz_full)
 
 
 @pytest.mark.parametrize("use_rust", [True, False])
@@ -211,6 +235,16 @@ def test_error_validation(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> No
         gf2.css_logicals(
             np.array([[1, 0, 0]], dtype=np.uint8), np.array([[1, 0, 0]], dtype=np.uint8)
         )
+    with pytest.raises(ValueError):
+        gf2.css_logicals_csr(
+            np.array([[1, 0, 0]], dtype=np.uint8), np.array([[1, 0, 0]], dtype=np.uint8)
+        )
+    with pytest.raises(ValueError):
+        gf2.css_logicals_csr(np.zeros((1, 3), dtype=np.uint8), np.zeros((1, 4), dtype=np.uint8))
+    with pytest.raises(ValueError):
+        gf2.as_binary_csr(sp.csr_matrix((3, 4), dtype=np.complex128))
+    with pytest.raises(ValueError):
+        gf2.as_binary_dense(sp.csr_matrix((3, 4), dtype=np.complex128))
     with pytest.raises(ValueError):
         gf2.logical_basis(np.zeros((1, 4), dtype=np.uint8), np.zeros((1, 5), dtype=np.uint8))
     # B1 regression: non-orthogonal logical_basis must raise ValueError.
@@ -306,12 +340,14 @@ def test_solve_square_and_css_public_parity(n: int, rhs_cols: int, seed: int) ->
 
     x_rs = gf2.solve_square(a, b)
     lx_rs, lz_rs = gf2.css_logicals(hx, hz)
+    lx_csr_rs, lz_csr_rs = gf2.css_logicals_csr(sp.csr_matrix(hx), sp.csr_matrix(hz))
     lb_rs, k_rs = gf2.logical_basis(hz, hx)
 
     gf2._core = None
     try:
         x_py = gf2.solve_square(a, b)
         lx_py, lz_py = gf2.css_logicals(hx, hz)
+        lx_csr_py, lz_csr_py = gf2.css_logicals_csr(sp.csr_matrix(hx), sp.csr_matrix(hz))
         lb_py, k_py = gf2.logical_basis(hz, hx)
     finally:
         gf2._core = core
@@ -324,6 +360,10 @@ def test_solve_square_and_css_public_parity(n: int, rhs_cols: int, seed: int) ->
     assert lz_rs.shape == (k_expected, n)
     assert np.array_equal(lx_rs, lx_py)
     assert np.array_equal(lz_rs, lz_py)
+    assert np.array_equal(lx_csr_rs.toarray(), lx_rs)
+    assert np.array_equal(lz_csr_rs.toarray(), lz_rs)
+    assert np.array_equal(lx_csr_py.toarray(), lx_rs)
+    assert np.array_equal(lz_csr_py.toarray(), lz_rs)
     assert lx_py is not lz_py
     if k_expected > 0:
         assert not np.any((lx_rs.astype(np.int64) @ hz.astype(np.int64).T) % 2)
@@ -332,8 +372,27 @@ def test_solve_square_and_css_public_parity(n: int, rhs_cols: int, seed: int) ->
             (lx_rs.astype(np.int64) @ lz_rs.astype(np.int64).T) % 2,
             np.eye(k_expected, dtype=np.uint8),
         )
+        assert gf2.rank(np.vstack([hx, lx_rs])) == gf2.rank(hx) + k_expected
+        assert gf2.rank(np.vstack([hz, lz_rs])) == gf2.rank(hz) + k_expected
+        _, pz = gf2.rref(hz)
+        if pz:
+            assert not np.any(lz_rs[:, pz])
 
     assert k_rs == k_py == k_expected
     assert np.array_equal(lb_rs, lb_py)
     if k_expected > 0:
         assert np.all(gf2.zero_syndrome(hz, lb_rs))
+
+
+def test_core_gf2_css_logicals_csr_validation() -> None:
+    core = pytest.importorskip("qec_core._core")
+    with pytest.raises(TypeError):
+        core.gf2_css_logicals_csr(True, 3, [0, 0], [], 0, [0], [])  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        core.gf2_css_logicals_csr(-1, 3, [0], [], 0, [0], [])
+    with pytest.raises(ValueError):
+        core.gf2_css_logicals_csr(1, 3, [0, 1], [3], 0, [0], [])
+    with pytest.raises(ValueError):
+        core.gf2_css_logicals_csr(1, 3, [0, 2], [0], 0, [0], [])
+    with pytest.raises(ValueError):
+        core.gf2_css_logicals_csr(1, 3, [0, 1], [0], 1, [0, 1], [0])

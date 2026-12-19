@@ -22,6 +22,21 @@ def gf2_logical_basis(
 def gf2_css_logicals(
     hx: NDArray[np.uint8], hz: NDArray[np.uint8]
 ) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]: ...
+def gf2_css_logicals_csr(
+    nrows_x: int,
+    ncols: int,
+    indptr_x: Any,
+    indices_x: Any,
+    nrows_z: int,
+    indptr_z: Any,
+    indices_z: Any,
+) -> tuple[
+    int,
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+]: ...
 
 class SparseParityCheck:
     def __new__(

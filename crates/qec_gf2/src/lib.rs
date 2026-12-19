@@ -20,8 +20,8 @@
 //! - [`SparseBinaryMatrix::from_dense`] strictly requires every entry to be
 //!   `0` or `1`, returning [`Gf2Error::Value`] otherwise.
 //! - [`BitMat::from_supports`], [`BitMat::try_from_supports`],
-//!   [`ColumnEliminator::push_column`], and [`ColumnEliminator::set_target`]
-//!   cancel duplicate indices modulo 2 (XOR).
+//!   [`BitMat::try_from_csr`], [`ColumnEliminator::push_column`], and
+//!   [`ColumnEliminator::set_target`] cancel duplicate indices modulo 2 (XOR).
 //! - [`BitVec::from_ones`] is idempotent on duplicate indices (sets the bit).
 //! - [`SparseBinaryMatrix::from_columns`], [`SparseBinaryMatrix::from_csr`],
 //!   and [`SparseBinaryMatrix::from_csc`] reject duplicate entries with

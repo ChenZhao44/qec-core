@@ -17,6 +17,13 @@ use qec_graph::{
 
 type PyArray1I64<'py> = Bound<'py, PyArray1<i64>>;
 type PyArray2U8<'py> = Bound<'py, PyArray2<u8>>;
+type CsrLogicals<'py> = (
+    usize,
+    PyArray1I64<'py>,
+    PyArray1I64<'py>,
+    PyArray1I64<'py>,
+    PyArray1I64<'py>,
+);
 type ComponentList = Vec<(Vec<usize>, Vec<usize>)>;
 type DegreeDistribution = (BTreeMap<usize, usize>, BTreeMap<usize, usize>);
 type SparseReduce<'py> = (
@@ -453,6 +460,48 @@ fn gf2_css_logicals<'py>(
         .detach(|| BitMat::css_logicals(&hxm, &hzm))
         .map_err(gf2_err_to_py)?;
     Ok((bitmat_to_py(py, &lx), bitmat_to_py(py, &lz)))
+}
+
+/// Canonical dual CSS logical operator bases `(Lx, Lz)` directly from CSR inputs to CSR outputs.
+///
+/// Returns `(k, lx_indptr, lx_indices, lz_indptr, lz_indices)` for shapes `(k, ncols)`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn gf2_css_logicals_csr<'py>(
+    py: Python<'py>,
+    nrows_x: &Bound<'py, PyAny>,
+    ncols: &Bound<'py, PyAny>,
+    indptr_x: &Bound<'py, PyAny>,
+    indices_x: &Bound<'py, PyAny>,
+    nrows_z: &Bound<'py, PyAny>,
+    indptr_z: &Bound<'py, PyAny>,
+    indices_z: &Bound<'py, PyAny>,
+) -> PyResult<CsrLogicals<'py>> {
+    let nrows_x = extract_nonneg_usize(nrows_x, "nrows_x", false)?;
+    let ncols = extract_nonneg_usize(ncols, "ncols", false)?;
+    let nrows_z = extract_nonneg_usize(nrows_z, "nrows_z", false)?;
+    let indptr_x = extract_usize_vec(indptr_x, "indptr_x", false)?;
+    let indices_x = extract_usize_vec(indices_x, "indices_x", false)?;
+    let indptr_z = extract_usize_vec(indptr_z, "indptr_z", false)?;
+    let indices_z = extract_usize_vec(indices_z, "indices_z", false)?;
+    let (k, lx_ptr, lx_idx, lz_ptr, lz_idx) = py
+        .detach(|| -> Result<_, Gf2Error> {
+            let hxm = BitMat::try_from_csr(nrows_x, ncols, &indptr_x, &indices_x)?;
+            let hzm = BitMat::try_from_csr(nrows_z, ncols, &indptr_z, &indices_z)?;
+            let (lx, lz) = BitMat::css_logicals(&hxm, &hzm)?;
+            let k = lx.nrows();
+            let (lx_ptr, lx_idx) = lx.to_csr_parts();
+            let (lz_ptr, lz_idx) = lz.to_csr_parts();
+            Ok((k, lx_ptr, lx_idx, lz_ptr, lz_idx))
+        })
+        .map_err(gf2_err_to_py)?;
+    Ok((
+        k,
+        slice_to_i64_array(py, &lx_ptr),
+        slice_to_i64_array(py, &lx_idx),
+        slice_to_i64_array(py, &lz_ptr),
+        slice_to_i64_array(py, &lz_idx),
+    ))
 }
 
 // ------------------------------------------------------------------ qec-graph
@@ -938,6 +987,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gf2_solve_square, m)?)?;
     m.add_function(wrap_pyfunction!(gf2_logical_basis, m)?)?;
     m.add_function(wrap_pyfunction!(gf2_css_logicals, m)?)?;
+    m.add_function(wrap_pyfunction!(gf2_css_logicals_csr, m)?)?;
     m.add_class::<PySparseParityCheck>()?;
     m.add_class::<PyCyclicParityCheck>()?;
     Ok(())

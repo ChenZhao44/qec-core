@@ -150,6 +150,62 @@ impl BitMat {
         Ok(m)
     }
 
+    /// Checked CSR constructor (duplicates within a row cancel mod 2).
+    pub fn try_from_csr(
+        nrows: usize,
+        ncols: usize,
+        indptr: &[usize],
+        indices: &[usize],
+    ) -> Result<Self, Gf2Error> {
+        let words = bits::words_for(ncols);
+        nrows
+            .checked_mul(words)
+            .ok_or_else(|| Gf2Error::Shape(format!("dimensions {nrows} x {ncols} overflow")))?;
+        if indptr.len() != nrows + 1 {
+            return Err(Gf2Error::Shape(format!(
+                "index pointer has length {}, expected {}",
+                indptr.len(),
+                nrows + 1
+            )));
+        }
+        if indptr[0] != 0
+            || indptr[nrows] != indices.len()
+            || indptr.windows(2).any(|w| w[0] > w[1])
+        {
+            return Err(Gf2Error::Shape(
+                "index pointer must rise monotonically from 0 to the number of indices".to_string(),
+            ));
+        }
+        let mut m = BitMat::zeros(nrows, ncols);
+        for r in 0..nrows {
+            for &c in &indices[indptr[r]..indptr[r + 1]] {
+                if c >= ncols {
+                    return Err(Gf2Error::Index(format!(
+                        "column index {c} in row {r} out of range for {ncols} columns"
+                    )));
+                }
+                m.flip(r, c);
+            }
+        }
+        Ok(m)
+    }
+
+    /// Export as canonical sorted CSR arrays `(indptr, indices)` with explicit 1s only.
+    pub fn to_csr_parts(&self) -> (Vec<usize>, Vec<usize>) {
+        let mut indptr = Vec::with_capacity(self.nrows + 1);
+        let mut total_nnz = 0usize;
+        indptr.push(0);
+        for r in 0..self.nrows {
+            total_nnz += self.row_weight(r) as usize;
+            indptr.push(total_nnz);
+        }
+        let mut indices = Vec::with_capacity(total_nnz);
+        for r in 0..self.nrows {
+            indices.extend(bits::iter_ones(self.row(r)));
+        }
+        (indptr, indices)
+    }
+
     #[inline]
     pub fn nrows(&self) -> usize {
         self.nrows
@@ -413,12 +469,27 @@ impl BitMat {
                 self.ncols, other.ncols
             )));
         }
+        if self.nrows == 0 || other.nrows == 0 || self.ncols == 0 {
+            return Ok(true);
+        }
+        let mut nz: Vec<(usize, Word)> = Vec::new();
         for i in 0..self.nrows {
-            let a = self.row(i);
+            nz.clear();
+            for (wi, &w) in self.row(i).iter().enumerate() {
+                if w != 0 {
+                    nz.push((wi, w));
+                }
+            }
+            if nz.is_empty() {
+                continue;
+            }
             for j in 0..other.nrows {
                 let b = other.row(j);
-                let parity: u32 = a.iter().zip(b).map(|(x, y)| (x & y).count_ones()).sum();
-                if parity & 1 != 0 {
+                let mut parity_word: Word = 0;
+                for &(wi, w) in &nz {
+                    parity_word ^= w & b[wi];
+                }
+                if parity_word.count_ones() & 1 != 0 {
                     return Ok(false);
                 }
             }
@@ -653,6 +724,9 @@ impl BitMat {
     /// - `Lx @ Hz^T == 0 (mod 2)`
     /// - `Lz @ Hx^T == 0 (mod 2)`
     /// - `Lx @ Lz^T == I_k (mod 2)`
+    ///
+    /// Uses the dual-complement RREF algorithm (two RREFs, zero dense kernel
+    /// materialization, and no `k x k` Gram matrix inversion).
     pub fn css_logicals(hx: &BitMat, hz: &BitMat) -> Result<(BitMat, BitMat), Gf2Error> {
         if hx.ncols != hz.ncols {
             return Err(Gf2Error::Shape(format!(
@@ -666,23 +740,88 @@ impl BitMat {
             ));
         }
         let n = hx.ncols;
-        let ker_z = hz.kernel();
-        let lx = ker_z.complement_basis(hx)?;
-        let k = lx.nrows;
+        if n == 0 {
+            return Ok((BitMat::zeros(0, 0), BitMat::zeros(0, 0)));
+        }
+
+        // 1. RREF(Hz) -> pivot columns P_Z and free columns F_Z = [0, n) \ P_Z.
+        let (rz, pz) = hz.rref();
+        let mut is_pz = vec![false; n];
+        for &p in &pz {
+            is_pz[p] = true;
+        }
+        let mut fz = Vec::with_capacity(n - pz.len());
+        let mut fz_pos = vec![usize::MAX; n];
+        for (c, &piv) in is_pz.iter().enumerate() {
+            if !piv {
+                fz_pos[c] = fz.len();
+                fz.push(c);
+            }
+        }
+        let n_fz = fz.len();
+        if n_fz == 0 {
+            return Ok((BitMat::zeros(0, n), BitMat::zeros(0, n)));
+        }
+
+        // 2. Restrict Hx to F_Z (injective on rowspace(Hx) since rowspace(Hx) <= ker(Hz))
+        //    and compute RREF -> pivots Q_X (relative to F_Z) and logical columns L = F_Z \ Q_X.
+        let mut hx_fz = BitMat::zeros(hx.nrows, n_fz);
+        for r in 0..hx.nrows {
+            for c in bits::iter_ones(hx.row(r)) {
+                let rel = fz_pos[c];
+                if rel != usize::MAX {
+                    hx_fz.set(r, rel);
+                }
+            }
+        }
+        let (rx, qx_rel) = hx_fz.rref();
+        let mut is_qx_rel = vec![false; n_fz];
+        for &q in &qx_rel {
+            is_qx_rel[q] = true;
+        }
+        let mut l_cols = Vec::with_capacity(n_fz - qx_rel.len());
+        let mut l_pos_in_n = vec![usize::MAX; n];
+        let mut l_pos_in_fz = vec![usize::MAX; n_fz];
+        for (rel, &is_q) in is_qx_rel.iter().enumerate() {
+            if !is_q {
+                let j = l_cols.len();
+                let col = fz[rel];
+                l_pos_in_n[col] = j;
+                l_pos_in_fz[rel] = j;
+                l_cols.push(col);
+            }
+        }
+        let k = l_cols.len();
         if k == 0 {
             return Ok((BitMat::zeros(0, n), BitMat::zeros(0, n)));
         }
-        let ker_x = hx.kernel();
-        let lz_raw = ker_x.complement_basis(hz)?;
-        if lz_raw.nrows != k {
-            return Err(Gf2Error::Value(format!(
-                "CSS logical dimension mismatch: dim(Lx)={k} != dim(Lz)={}",
-                lz_raw.nrows
-            )));
+
+        // 3. Read off canonical dual logical pairs directly:
+        //    - Lx[j] has 1 at L[j], Rz[:, L[j]] on P_Z, and 0 elsewhere in F_Z.
+        //    - Lz[j] has 1 at L[j], Rx[:, L_rel[j]] on Q_X, and 0 on P_Z.
+        let mut lx = BitMat::zeros(k, n);
+        let mut lz = BitMat::zeros(k, n);
+        for (j, &col) in l_cols.iter().enumerate() {
+            lx.set(j, col);
+            lz.set(j, col);
         }
-        let gram = lx.matmul_transpose(&lz_raw)?;
-        let gram_inv = gram.solve_square(&BitMat::identity(k))?;
-        let lz = gram_inv.transpose().matmul(&lz_raw)?;
+        for (ri, &p) in pz.iter().enumerate() {
+            for c in bits::iter_ones(rz.row(ri)) {
+                let j = l_pos_in_n[c];
+                if j != usize::MAX {
+                    lx.set(j, p);
+                }
+            }
+        }
+        for (ri, &q_rel) in qx_rel.iter().enumerate() {
+            let q = fz[q_rel];
+            for c_rel in bits::iter_ones(rx.row(ri)) {
+                let j = l_pos_in_fz[c_rel];
+                if j != usize::MAX {
+                    lz.set(j, q);
+                }
+            }
+        }
         Ok((lx, lz))
     }
 }

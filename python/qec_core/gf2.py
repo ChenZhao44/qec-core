@@ -32,6 +32,7 @@ __all__ = [
     "as_binary_csr",
     "as_binary_dense",
     "css_logicals",
+    "css_logicals_csr",
     "in_rowspace",
     "in_rowspace_batch",
     "kernel",
@@ -115,11 +116,13 @@ def as_binary_csr(mat: Any) -> sp.csr_matrix:
         coo = mat.tocoo(copy=True)
         if coo.ndim != 2:
             raise ValueError(f"Expected 2D matrix, got shape {coo.shape}")
+        # Validate dtype and entries before handling empty/duplicate cancellation
+        # so empty complex sparse matrices are rejected consistently with dense inputs,
+        # and widen to int64 before CSR conversion sums duplicates so bool (logical OR)
+        # or uint8 (overflow at 256) never corrupt GF(2) parity.
+        vals = _to_binary_array(np.asarray(coo.data)).astype(np.int64)
         if coo.nnz == 0:
             return sp.csr_matrix(coo.shape, dtype=np.uint8)
-        # Validate entries and widen to int64 before CSR conversion sums duplicates
-        # so bool (logical OR) or uint8 (overflow at 256) never corrupt GF(2) parity.
-        vals = _to_binary_array(np.asarray(coo.data)).astype(np.int64)
         csr = sp.csr_matrix((vals, (coo.row, coo.col)), shape=coo.shape, dtype=np.int64)
         csr.sum_duplicates()
         csr.data = (np.asarray(csr.data, dtype=np.int64) & 1).astype(np.uint8)
@@ -268,47 +271,6 @@ def _solve_square_py(a_mat: NDArray[np.uint8], b_mat: NDArray[np.uint8]) -> NDAr
     return reduced[:n, n:].copy()
 
 
-def _complement_basis_py(
-    space: NDArray[np.uint8], subspace: NDArray[np.uint8]
-) -> NDArray[np.uint8]:
-    m, n = space.shape
-    if m == 0:
-        return np.zeros((0, n), dtype=np.uint8)
-    r_sub, piv_sub = _rref_py(subspace)
-    w_space = _pack_rows(space)
-    if piv_sub:
-        w_sub = _pack_rows(r_sub)
-        for idx, col in enumerate(piv_sub):
-            word = col >> 6
-            mask = np.uint64(1) << np.uint64(col & 63)
-            has_bit = (w_space[:, word] & mask) != 0
-            if np.any(has_bit):
-                w_space[has_bit] ^= w_sub[idx]
-    orig_idx = np.arange(m, dtype=np.int64)
-    chosen: list[int] = []
-    row = 0
-    for col in range(n):
-        word = col >> 6
-        mask = np.uint64(1) << np.uint64(col & 63)
-        nz = np.flatnonzero(w_space[row:, word] & mask)
-        if nz.size == 0:
-            continue
-        piv = row + int(nz[0])
-        if piv != row:
-            w_space[[row, piv]] = w_space[[piv, row]]
-            orig_idx[[row, piv]] = orig_idx[[piv, row]]
-        chosen.append(int(orig_idx[row]))
-        below = (w_space[row + 1 :, word] & mask) != 0
-        if np.any(below):
-            w_space[row + 1 :][below] ^= w_space[row]
-        row += 1
-        if row == m:
-            break
-    if not chosen:
-        return np.zeros((0, n), dtype=np.uint8)
-    return space[chosen].copy()
-
-
 def _logical_basis_py(h_check: NDArray[np.uint8], h_stab: NDArray[np.uint8]) -> NDArray[np.uint8]:
     if h_check.shape[1] != h_stab.shape[1]:
         raise ValueError(f"column count mismatch: {h_check.shape[1]} != {h_stab.shape[1]}")
@@ -337,20 +299,38 @@ def _css_logicals_py(
     if np.any((hx.astype(np.int64) @ hz.astype(np.int64).T) % 2):
         raise ValueError("Hx and Hz are not orthogonal over GF(2): Hx @ Hz^T != 0")
     n = hx.shape[1]
-    ker_z = _kernel_py(hz)
-    lx = _complement_basis_py(ker_z, hx)
-    k = lx.shape[0]
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.uint8), np.zeros((0, 0), dtype=np.uint8)
+
+    rz, pz = _rref_py(hz)
+    is_pz = np.zeros(n, dtype=bool)
+    if pz:
+        is_pz[pz] = True
+    fz = np.flatnonzero(~is_pz)
+    n_fz = int(fz.size)
+    if n_fz == 0:
+        return np.zeros((0, n), dtype=np.uint8), np.zeros((0, n), dtype=np.uint8)
+
+    rx, qx_rel = _rref_py(hx[:, fz])
+    is_qx_rel = np.zeros(n_fz, dtype=bool)
+    if qx_rel:
+        is_qx_rel[qx_rel] = True
+    l_rel = np.flatnonzero(~is_qx_rel)
+    k = int(l_rel.size)
     if k == 0:
         return np.zeros((0, n), dtype=np.uint8), np.zeros((0, n), dtype=np.uint8)
-    ker_x = _kernel_py(hx)
-    lz_raw = _complement_basis_py(ker_x, hz)
-    if lz_raw.shape[0] != k:
-        raise ValueError(
-            f"CSS logical dimension mismatch: dim(Lx)={k} != dim(Lz)={lz_raw.shape[0]}"
-        )
-    gram = ((lx.astype(np.int64) @ lz_raw.astype(np.int64).T) % 2).astype(np.uint8)
-    gram_inv = _solve_square_py(gram, np.eye(k, dtype=np.uint8))
-    lz = ((gram_inv.T.astype(np.int64) @ lz_raw.astype(np.int64)) % 2).astype(np.uint8)
+
+    l_cols = fz[l_rel]
+    qx_cols = fz[qx_rel] if qx_rel else np.empty(0, dtype=np.intp)
+    lx = np.zeros((k, n), dtype=np.uint8)
+    lz = np.zeros((k, n), dtype=np.uint8)
+    row_idx = np.arange(k)
+    lx[row_idx, l_cols] = 1
+    if pz:
+        lx[:, pz] = rz[:, l_cols].T
+    lz[row_idx, l_cols] = 1
+    if qx_rel:
+        lz[:, qx_cols] = rx[:, l_rel].T
     return lx, lz
 
 
@@ -473,7 +453,7 @@ def logical_basis(h_check: Any, h_stab: Any) -> tuple[NDArray[np.uint8], int]:
 def css_logicals(hx: Any, hz: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
     """Compute canonical dual logical operator bases ``(Lx, Lz)`` for CSS code ``(Hx, Hz)``.
 
-    Satisfies:
+    Uses the dual-complement RREF construction and satisfies:
     - ``Lx @ Hz.T == 0 (mod 2)``
     - ``Lz @ Hx.T == 0 (mod 2)``
     - ``Lx @ Lz.T == I_k (mod 2)``
@@ -483,3 +463,51 @@ def css_logicals(hx: Any, hz: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8]
     if _core is not None:
         return _core.gf2_css_logicals(hx_d, hz_d)
     return _css_logicals_py(hx_d, hz_d)
+
+
+def css_logicals_csr(hx: Any, hz: Any) -> tuple[sp.csr_matrix, sp.csr_matrix]:
+    """Compute canonical dual CSS logical operator bases ``(Lx, Lz)`` in canonical binary CSR.
+
+    Returns the exact same dual-complement RREF basis as :func:`css_logicals`, while
+    avoiding dense ``(m, n)`` and ``(k, n)`` intermediate allocations when the compiled
+    Rust backend is active.
+    """
+    hx_csr = as_binary_csr(hx)
+    hz_csr = as_binary_csr(hz)
+    hx_shape = hx_csr.shape
+    hz_shape = hz_csr.shape
+    assert hx_shape is not None and hz_shape is not None
+    mx, nx = int(hx_shape[0]), int(hx_shape[1])
+    mz, nz = int(hz_shape[0]), int(hz_shape[1])
+    if nx != nz:
+        raise ValueError(f"Hx and Hz column counts differ: {nx} != {nz}")
+    if _core is not None:
+        k, lx_ptr, lx_idx, lz_ptr, lz_idx = _core.gf2_css_logicals_csr(
+            mx,
+            nx,
+            hx_csr.indptr,
+            hx_csr.indices,
+            mz,
+            hz_csr.indptr,
+            hz_csr.indices,
+        )
+        lx = sp.csr_matrix(
+            (np.ones(lx_idx.shape[0], dtype=np.uint8), lx_idx, lx_ptr),
+            shape=(k, nx),
+            dtype=np.uint8,
+        )
+        lx.has_sorted_indices = True
+        lx.has_canonical_format = True
+        lz = sp.csr_matrix(
+            (np.ones(lz_idx.shape[0], dtype=np.uint8), lz_idx, lz_ptr),
+            shape=(k, nx),
+            dtype=np.uint8,
+        )
+        lz.has_sorted_indices = True
+        lz.has_canonical_format = True
+        return lx, lz
+    lx_d, lz_d = _css_logicals_py(
+        np.ascontiguousarray(hx_csr.toarray(), dtype=np.uint8),
+        np.ascontiguousarray(hz_csr.toarray(), dtype=np.uint8),
+    )
+    return as_binary_csr(lx_d), as_binary_csr(lz_d)
