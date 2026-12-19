@@ -299,8 +299,8 @@ fn eliminator_exact_word_boundary_rows_and_target_flips() {
 #[test]
 fn set_target_and_flip_before_same_stride_grow_rows_keep_new_rows_zero() {
     for reduction in [Reduction::Forward, Reduction::Full] {
-        // Start with 65 rows (stride = 2), grow to 120 (stride stays 2, same-stride growth),
-        // also test reset() from a larger stride back to smaller rows followed by growth.
+        // Start at 130 rows (stride = 3), reset to 65 rows (stride = 2), then grow
+        // within the same stride to 80 rows to verify words past active rows stay zero.
         let mut elim = ColumnEliminator::new(130, reduction);
         elim.push_column(&[0, 129]);
         elim.set_target(&[0, 129]);
