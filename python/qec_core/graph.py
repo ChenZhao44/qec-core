@@ -400,13 +400,18 @@ class GroupAlgebraParityCheck(_core.GroupAlgebraParityCheck):
         else:
             sp_h = SparseParityCheck.from_matrix(h)
         if stabilizer is None:
+            stab_arg: list[Any] | None = None
             degree = group.order
         else:
-            # Validate stabilizer size cleanly before computing block shape.
+            if isinstance(stabilizer, (str, bytes, bytearray)):
+                raise TypeError(
+                    f"stabilizer must be a sequence of integers, not {type(stabilizer).__name__}"
+                )
             stab_list = list(stabilizer)
-            if not stab_list or group.order % len(stab_list) != 0:
-                # Let Rust produce the exact validation error.
-                return cast(_G, cls.from_sparse(sp_h, group, [], stabilizer=stabilizer))
+            # Delegate strict element/subgroup validation (bools, bounds, duplicates, closure)
+            # to Rust before computing block dimensions, and pass stab_list (not an exhausted iterator).
+            group.core(stab_list)
+            stab_arg = stab_list
             degree = group.order // len(stab_list)
         m, n = sp_h.shape
         if m == 0 or n == 0 or m % degree != 0 or n % degree != 0:
@@ -414,7 +419,7 @@ class GroupAlgebraParityCheck(_core.GroupAlgebraParityCheck):
                 f"matrix shape {(m, n)} must be positive multiples of coset degree {degree}"
             )
         norm_sides = _normalize_sides(sides, m // degree, n // degree)
-        return cast(_G, cls.from_sparse(sp_h, group, norm_sides, stabilizer=stabilizer))
+        return cast(_G, cls.from_sparse(sp_h, group, norm_sides, stabilizer=stab_arg))
 
     @property
     def group(self) -> FiniteGroup:

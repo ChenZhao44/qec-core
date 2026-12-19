@@ -502,6 +502,31 @@ def test_coset_space_option_b_kasai_analog_and_pickle() -> None:
         mono.to_dense(), group=g, sides="LR", stabilizer=h
     )
     assert mono_re == mono
+    # B1 regression: generator/iterator stabilizer works in from_matrix
+    mono_iter = GroupAlgebraParityCheck.from_matrix(
+        mono.to_dense(), group=g, sides="LR", stabilizer=(x for x in h)
+    )
+    assert mono_iter == mono
+
+    # Stabilizer validation errors in from_matrix (bools, strings, duplicates, OOB, non-subgroup)
+    with pytest.raises(TypeError):
+        GroupAlgebraParityCheck.from_matrix(
+            mono.to_dense(), group=g, sides="LR", stabilizer=[0, True]
+        )
+    with pytest.raises(TypeError):
+        GroupAlgebraParityCheck.from_matrix(mono.to_dense(), group=g, sides="LR", stabilizer="01")
+    with pytest.raises(IndexError):
+        GroupAlgebraParityCheck.from_matrix(mono.to_dense(), group=g, sides="LR", stabilizer=[0, 0])
+    with pytest.raises(IndexError):
+        GroupAlgebraParityCheck.from_matrix(
+            mono.to_dense(), group=g, sides="LR", stabilizer=[0, 99]
+        )
+    with pytest.raises(ValueError, match="subgroup|closed|divide"):
+        GroupAlgebraParityCheck.from_matrix(
+            mono.to_dense(), group=g, sides="LR", stabilizer=[0, 1, 2]
+        )
+    with pytest.raises(ValueError, match="nonempty"):
+        GroupAlgebraParityCheck.from_matrix(mono.to_dense(), group=g, sides="LR", stabilizer=[])
 
     # Pickle round-trip preserves non-regular stabilizer across all protocols (including subclass)
     sub = _SubGA.from_matrix(mono.to_dense(), group=g, sides="LR", stabilizer=h)
