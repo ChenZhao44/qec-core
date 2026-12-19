@@ -110,9 +110,10 @@ def test_sparse_and_non_contiguous_inputs(monkeypatch: pytest.MonkeyPatch, use_r
     assert piv_b == piv_d
     assert np.array_equal(rows_b, rows_d)
 
-    # Exact finite integral float arrays, scipy float sparse matrices, empty float arrays,
-    # nested empty lists, and integer object arrays are accepted (B-R2-1 regression).
-    assert gf2.rank(np.eye(3)) == 3
+    # Exact finite integral float arrays (float16/32/64/longdouble), scipy float sparse matrices,
+    # empty float arrays, nested empty lists, and integer object arrays are accepted.
+    for dt in (np.float16, np.float32, np.float64, np.longdouble):
+        assert gf2.rank(np.eye(3, dtype=dt)) == 3
     assert gf2.rank(sp.eye(3, format="csr")) == 3
     assert gf2.rank(np.zeros((0, 4))) == 0
     assert gf2.rank([[]]) == 0
@@ -233,6 +234,9 @@ def test_error_validation(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> No
     ]:
         with pytest.raises(ValueError):
             gf2.rref(bad)
+    if np.finfo(np.longdouble).nmant > 53:
+        with pytest.raises(ValueError):
+            gf2.rref(np.array([[np.longdouble(1 << 53) + np.longdouble(1), np.longdouble(0)]]))
     with pytest.raises(ValueError):
         gf2.reduce(np.array([0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]), rows, piv)
 

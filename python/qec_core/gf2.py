@@ -54,12 +54,13 @@ def _to_binary_array(arr: NDArray[Any]) -> NDArray[np.uint8]:
     if np.issubdtype(arr.dtype, np.floating):
         if arr.size == 0:
             return np.zeros(arr.shape, dtype=np.uint8)
-        f64 = np.asarray(arr, dtype=np.float64)
-        if not np.all(np.isfinite(f64)):
+        farr = arr if arr.dtype.itemsize > 8 else np.asarray(arr, dtype=np.float64)
+        limit = np.asarray(_MAX_EXACT_FLOAT_INT, dtype=farr.dtype)
+        if not np.all(np.isfinite(farr)):
             raise ValueError("Binary input contains non-finite (NaN or inf) float values")
-        if np.any(np.abs(f64) > _MAX_EXACT_FLOAT_INT) or not np.all(np.trunc(f64) == f64):
+        if np.any(np.abs(farr) > limit) or not np.all(np.trunc(farr) == farr):
             raise ValueError("Binary float input must contain exact finite integers within +-2**53")
-        return np.ascontiguousarray((f64.astype(np.int64) & 1).astype(np.uint8, copy=False))
+        return np.ascontiguousarray((farr.astype(np.int64) & 1).astype(np.uint8, copy=False))
     if arr.dtype == object:
         if arr.size == 0:
             return np.zeros(arr.shape, dtype=np.uint8)
