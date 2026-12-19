@@ -5,14 +5,23 @@ from __future__ import annotations
 from . import code, dem, gf2, graph, io, symplectic
 from .code import CSSCode, Sector, StabilizerCode
 from .dem import DEMProblem, DEMReduction
-from .graph import CyclicParityCheck, SparseParityCheck
+from .graph import (
+    CyclicLift,
+    CyclicParityCheck,
+    FiniteGroup,
+    GroupAlgebraParityCheck,
+    SparseParityCheck,
+)
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = [
     "CSSCode",
+    "CyclicLift",
     "CyclicParityCheck",
     "DEMProblem",
     "DEMReduction",
+    "FiniteGroup",
+    "GroupAlgebraParityCheck",
     "Sector",
     "SparseParityCheck",
     "StabilizerCode",
