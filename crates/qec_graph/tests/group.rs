@@ -329,15 +329,17 @@ fn normal_subgroups_match_brute_force_on_small_groups() {
         FiniteGroup::abelian(&[2, 4]).unwrap(),
         FiniteGroup::abelian(&[2, 2, 2]).unwrap(),
         s3.clone(),
-        d4,
+        d4.clone(),
         q8,
         direct_product(&s3, &c2),
         direct_product(&c2, &c3),
+        direct_product(&d4, &c2),
+        dihedral_group(8),
     ];
 
     for g in &groups {
         let n = g.order();
-        assert!(n <= 12);
+        assert!(n <= 16);
         let mut expected = Vec::new();
         // Enumerate all subsets containing 0 whose size divides n.
         for mask in (1u32..(1u32 << n)).step_by(2) {
@@ -354,6 +356,17 @@ fn normal_subgroups_match_brute_force_on_small_groups() {
         let got = g.normal_subgroups(1024).unwrap();
         assert_eq!(got, expected);
     }
+
+    // Fast regression check: cyclic(65536) has only 17 normal subgroups and finishes quickly.
+    let c65536 = FiniteGroup::cyclic(65536).unwrap();
+    let t0 = Instant::now();
+    let subs = c65536.normal_subgroups(64).unwrap();
+    assert_eq!(subs.len(), 17);
+    assert!(
+        t0.elapsed().as_secs_f64() < 0.5,
+        "cyclic(65536) normal_subgroups took {:.3}s",
+        t0.elapsed().as_secs_f64()
+    );
 }
 
 #[test]
