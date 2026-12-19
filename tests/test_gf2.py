@@ -396,3 +396,22 @@ def test_core_gf2_css_logicals_csr_validation() -> None:
         core.gf2_css_logicals_csr(1, 3, [0, 2], [0], 0, [0], [])
     with pytest.raises(ValueError):
         core.gf2_css_logicals_csr(1, 3, [0, 1], [0], 1, [0, 1], [0])
+    # MINOR-1 regression: nrows == 2**64 - 1 with ncols <= 64 must return ValueError, not PanicException.
+    u64_max = (1 << 64) - 1
+    for ncols in (0, 1, 64, 65):
+        with pytest.raises(ValueError):
+            core.gf2_css_logicals_csr(u64_max, ncols, [], [], 0, [0], [])
+        with pytest.raises(ValueError):
+            core.gf2_css_logicals_csr(0, ncols, [0], [], u64_max, [], [])
+    # MINOR-2 regression: huge scalar ncols must raise MemoryError cleanly, never abort/panic.
+    for huge_n in (1 << 25, 1 << 45, 1 << 62, u64_max):
+        with pytest.raises(MemoryError):
+            core.gf2_css_logicals_csr(0, huge_n, [0], [], 0, [0], [])
+    with pytest.raises(MemoryError):
+        core.gf2_css_logicals_csr(1, 1 << 45, [0, 0], [], 0, [0], [])
+    # Bad indptr with huge ncols still reports shape ValueError before memory check.
+    with pytest.raises(ValueError):
+        core.gf2_css_logicals_csr(0, 1 << 45, [], [], 0, [0], [])
+    empty_huge = sp.csr_matrix((0, 1 << 45), dtype=np.uint8)
+    with pytest.raises(MemoryError):
+        gf2.css_logicals_csr(empty_huge, empty_huge)

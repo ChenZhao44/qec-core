@@ -30,6 +30,67 @@ const fn trailing_mask(ncols: usize) -> Word {
     }
 }
 
+fn try_vec_with_capacity<T>(cap: usize, label: &str) -> Result<Vec<T>, Gf2Error> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| Gf2Error::Memory(format!("failed to allocate {cap} elements for {label}")))?;
+    Ok(out)
+}
+
+fn try_vec_filled<T: Clone>(len: usize, value: T, label: &str) -> Result<Vec<T>, Gf2Error> {
+    let mut out = try_vec_with_capacity(len, label)?;
+    out.resize(len, value);
+    Ok(out)
+}
+
+fn validate_csr_indptr(nrows: usize, indptr: &[usize], indices_len: usize) -> Result<(), Gf2Error> {
+    let expected_indptr = nrows.checked_add(1).ok_or_else(|| {
+        Gf2Error::Shape(format!("row count {nrows} overflows index pointer length"))
+    })?;
+    if indptr.len() != expected_indptr {
+        return Err(Gf2Error::Shape(format!(
+            "index pointer has length {}, expected {expected_indptr}",
+            indptr.len(),
+        )));
+    }
+    if indptr[0] != 0 || indptr[nrows] != indices_len || indptr.windows(2).any(|w| w[0] > w[1]) {
+        return Err(Gf2Error::Shape(
+            "index pointer must rise monotonically from 0 to the number of indices".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_css_logicals_budget(nrows_x: usize, nrows_z: usize, ncols: usize) -> Result<(), Gf2Error> {
+    let words = bits::words_for(ncols);
+    let k_lower = ncols.saturating_sub(nrows_x).saturating_sub(nrows_z);
+    if k_lower == 0 {
+        return Ok(());
+    }
+    let min_words_one = k_lower.checked_mul(words).ok_or_else(|| {
+        Gf2Error::Memory(format!(
+            "css_logicals output dimensions (>= {k_lower} x {ncols}) exceed addressable memory"
+        ))
+    })?;
+    let min_words_both = min_words_one.checked_mul(2).ok_or_else(|| {
+        Gf2Error::Memory(format!(
+            "css_logicals output dimensions (>= {k_lower} x {ncols}) exceed addressable memory"
+        ))
+    })?;
+    let min_bytes_both = min_words_both
+        .checked_mul(std::mem::size_of::<Word>())
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| {
+            Gf2Error::Memory(format!(
+                "css_logicals output dimensions (>= {k_lower} x {ncols}) exceed addressable memory"
+            ))
+        })?;
+    if (min_bytes_both as u64) >= (16u64 << 30) {
+        let _ = try_vec_with_capacity::<Word>(min_words_both, "css_logicals output")?;
+    }
+    Ok(())
+}
+
 impl BitMat {
     /// Allocate an `nrows x ncols` zero matrix.
     ///
@@ -47,6 +108,22 @@ impl BitMat {
             words,
             data: vec![0; len],
         }
+    }
+
+    /// Fallibly allocate an `nrows x ncols` zero matrix, returning
+    /// [`Gf2Error::Shape`] on dimension overflow or [`Gf2Error::Memory`] on OOM.
+    pub fn try_zeros(nrows: usize, ncols: usize) -> Result<Self, Gf2Error> {
+        let words = bits::words_for(ncols);
+        let len = nrows
+            .checked_mul(words)
+            .ok_or_else(|| Gf2Error::Shape(format!("dimensions {nrows} x {ncols} overflow")))?;
+        let data = try_vec_filled(len, 0u64, "BitMat")?;
+        Ok(BitMat {
+            nrows,
+            ncols,
+            words,
+            data,
+        })
     }
 
     pub fn identity(n: usize) -> Self {
@@ -157,26 +234,8 @@ impl BitMat {
         indptr: &[usize],
         indices: &[usize],
     ) -> Result<Self, Gf2Error> {
-        let words = bits::words_for(ncols);
-        nrows
-            .checked_mul(words)
-            .ok_or_else(|| Gf2Error::Shape(format!("dimensions {nrows} x {ncols} overflow")))?;
-        if indptr.len() != nrows + 1 {
-            return Err(Gf2Error::Shape(format!(
-                "index pointer has length {}, expected {}",
-                indptr.len(),
-                nrows + 1
-            )));
-        }
-        if indptr[0] != 0
-            || indptr[nrows] != indices.len()
-            || indptr.windows(2).any(|w| w[0] > w[1])
-        {
-            return Err(Gf2Error::Shape(
-                "index pointer must rise monotonically from 0 to the number of indices".to_string(),
-            ));
-        }
-        let mut m = BitMat::zeros(nrows, ncols);
+        validate_csr_indptr(nrows, indptr, indices.len())?;
+        let mut m = BitMat::try_zeros(nrows, ncols)?;
         for r in 0..nrows {
             for &c in &indices[indptr[r]..indptr[r + 1]] {
                 if c >= ncols {
@@ -190,20 +249,34 @@ impl BitMat {
         Ok(m)
     }
 
-    /// Export as canonical sorted CSR arrays `(indptr, indices)` with explicit 1s only.
-    pub fn to_csr_parts(&self) -> (Vec<usize>, Vec<usize>) {
-        let mut indptr = Vec::with_capacity(self.nrows + 1);
+    /// Fallibly export as canonical sorted CSR arrays `(indptr, indices)` with explicit 1s only.
+    pub fn try_to_csr_parts(&self) -> Result<(Vec<usize>, Vec<usize>), Gf2Error> {
+        let indptr_len = self.nrows.checked_add(1).ok_or_else(|| {
+            Gf2Error::Shape(format!(
+                "row count {} overflows index pointer length",
+                self.nrows
+            ))
+        })?;
+        let mut indptr = try_vec_with_capacity(indptr_len, "CSR indptr")?;
         let mut total_nnz = 0usize;
         indptr.push(0);
         for r in 0..self.nrows {
-            total_nnz += self.row_weight(r) as usize;
+            total_nnz = total_nnz
+                .checked_add(self.row_weight(r) as usize)
+                .ok_or_else(|| Gf2Error::Shape("CSR nnz count overflows usize".to_string()))?;
             indptr.push(total_nnz);
         }
-        let mut indices = Vec::with_capacity(total_nnz);
+        let mut indices = try_vec_with_capacity(total_nnz, "CSR indices")?;
         for r in 0..self.nrows {
             indices.extend(bits::iter_ones(self.row(r)));
         }
-        (indptr, indices)
+        Ok((indptr, indices))
+    }
+
+    /// Export as canonical sorted CSR arrays `(indptr, indices)` with explicit 1s only.
+    pub fn to_csr_parts(&self) -> (Vec<usize>, Vec<usize>) {
+        self.try_to_csr_parts()
+            .expect("BitMat CSR export allocation failed")
     }
 
     #[inline]
@@ -726,7 +799,11 @@ impl BitMat {
     /// - `Lx @ Lz^T == I_k (mod 2)`
     ///
     /// Uses the dual-complement RREF algorithm (two RREFs, zero dense kernel
-    /// materialization, and no `k x k` Gram matrix inversion).
+    /// materialization, and no `k x k` Gram matrix inversion). In addition to the
+    /// pairing identities above, the returned bases depend only on
+    /// `(rowspace(Hx), rowspace(Hz))` and satisfy `Lx|_{F_Z} = e_L` and
+    /// `Lz|_{P_Z} = 0`, where `P_Z` and `F_Z = [0, n) \ P_Z` are the pivot and
+    /// free columns of `rref(Hz)`.
     pub fn css_logicals(hx: &BitMat, hz: &BitMat) -> Result<(BitMat, BitMat), Gf2Error> {
         if hx.ncols != hz.ncols {
             return Err(Gf2Error::Shape(format!(
@@ -743,15 +820,18 @@ impl BitMat {
         if n == 0 {
             return Ok((BitMat::zeros(0, 0), BitMat::zeros(0, 0)));
         }
+        check_css_logicals_budget(hx.nrows, hz.nrows, n)?;
 
         // 1. RREF(Hz) -> pivot columns P_Z and free columns F_Z = [0, n) \ P_Z.
-        let (rz, pz) = hz.rref();
-        let mut is_pz = vec![false; n];
+        let mut rz = BitMat::try_zeros(hz.nrows, n)?;
+        rz.data.copy_from_slice(&hz.data);
+        let pz = rz.rref_in_place();
+        let mut fz_pos = try_vec_filled(n, usize::MAX, "css_logicals free index map")?;
+        let mut is_pz = try_vec_filled(n, false, "css_logicals pivot mask")?;
         for &p in &pz {
             is_pz[p] = true;
         }
-        let mut fz = Vec::with_capacity(n - pz.len());
-        let mut fz_pos = vec![usize::MAX; n];
+        let mut fz = try_vec_with_capacity(n - pz.len(), "css_logicals free columns")?;
         for (c, &piv) in is_pz.iter().enumerate() {
             if !piv {
                 fz_pos[c] = fz.len();
@@ -764,8 +844,8 @@ impl BitMat {
         }
 
         // 2. Restrict Hx to F_Z (injective on rowspace(Hx) since rowspace(Hx) <= ker(Hz))
-        //    and compute RREF -> pivots Q_X (relative to F_Z) and logical columns L = F_Z \ Q_X.
-        let mut hx_fz = BitMat::zeros(hx.nrows, n_fz);
+        //    and compute RREF in place -> pivots Q_X (relative to F_Z) and L = F_Z \ Q_X.
+        let mut hx_fz = BitMat::try_zeros(hx.nrows, n_fz)?;
         for r in 0..hx.nrows {
             for c in bits::iter_ones(hx.row(r)) {
                 let rel = fz_pos[c];
@@ -774,14 +854,15 @@ impl BitMat {
                 }
             }
         }
-        let (rx, qx_rel) = hx_fz.rref();
-        let mut is_qx_rel = vec![false; n_fz];
+        let qx_rel = hx_fz.rref_in_place();
+        let mut is_qx_rel = try_vec_filled(n_fz, false, "css_logicals x-pivot mask")?;
         for &q in &qx_rel {
             is_qx_rel[q] = true;
         }
-        let mut l_cols = Vec::with_capacity(n_fz - qx_rel.len());
-        let mut l_pos_in_n = vec![usize::MAX; n];
-        let mut l_pos_in_fz = vec![usize::MAX; n_fz];
+        let mut l_cols =
+            try_vec_with_capacity(n_fz - qx_rel.len(), "css_logicals logical columns")?;
+        let mut l_pos_in_n = try_vec_filled(n, usize::MAX, "css_logicals logical index map")?;
+        let mut l_pos_in_fz = try_vec_filled(n_fz, usize::MAX, "css_logicals restricted map")?;
         for (rel, &is_q) in is_qx_rel.iter().enumerate() {
             if !is_q {
                 let j = l_cols.len();
@@ -799,8 +880,8 @@ impl BitMat {
         // 3. Read off canonical dual logical pairs directly:
         //    - Lx[j] has 1 at L[j], Rz[:, L[j]] on P_Z, and 0 elsewhere in F_Z.
         //    - Lz[j] has 1 at L[j], Rx[:, L_rel[j]] on Q_X, and 0 on P_Z.
-        let mut lx = BitMat::zeros(k, n);
-        let mut lz = BitMat::zeros(k, n);
+        let mut lx = BitMat::try_zeros(k, n)?;
+        let mut lz = BitMat::try_zeros(k, n)?;
         for (j, &col) in l_cols.iter().enumerate() {
             lx.set(j, col);
             lz.set(j, col);
@@ -815,7 +896,7 @@ impl BitMat {
         }
         for (ri, &q_rel) in qx_rel.iter().enumerate() {
             let q = fz[q_rel];
-            for c_rel in bits::iter_ones(rx.row(ri)) {
+            for c_rel in bits::iter_ones(hx_fz.row(ri)) {
                 let j = l_pos_in_fz[c_rel];
                 if j != usize::MAX {
                     lz.set(j, q);
@@ -823,6 +904,25 @@ impl BitMat {
             }
         }
         Ok((lx, lz))
+    }
+
+    /// Compute canonical dual CSS logical bases directly from CSR inputs, validating
+    /// CSR structure and output memory budget before allocating dense bit-packed matrices.
+    pub fn css_logicals_from_csr(
+        nrows_x: usize,
+        ncols: usize,
+        indptr_x: &[usize],
+        indices_x: &[usize],
+        nrows_z: usize,
+        indptr_z: &[usize],
+        indices_z: &[usize],
+    ) -> Result<(BitMat, BitMat), Gf2Error> {
+        validate_csr_indptr(nrows_x, indptr_x, indices_x.len())?;
+        validate_csr_indptr(nrows_z, indptr_z, indices_z.len())?;
+        check_css_logicals_budget(nrows_x, nrows_z, ncols)?;
+        let hxm = BitMat::try_from_csr(nrows_x, ncols, indptr_x, indices_x)?;
+        let hzm = BitMat::try_from_csr(nrows_z, ncols, indptr_z, indices_z)?;
+        BitMat::css_logicals(&hxm, &hzm)
     }
 }
 

@@ -38,7 +38,10 @@ type CyclicReduce<'py> = (
 );
 
 fn gf2_err_to_py(err: Gf2Error) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    match err {
+        Gf2Error::Memory(msg) => PyMemoryError::new_err(msg),
+        other => PyValueError::new_err(other.to_string()),
+    }
 }
 
 fn graph_err_to_py(err: GraphError) -> PyErr {
@@ -486,12 +489,12 @@ fn gf2_css_logicals_csr<'py>(
     let indices_z = extract_usize_vec(indices_z, "indices_z", false)?;
     let (k, lx_ptr, lx_idx, lz_ptr, lz_idx) = py
         .detach(|| -> Result<_, Gf2Error> {
-            let hxm = BitMat::try_from_csr(nrows_x, ncols, &indptr_x, &indices_x)?;
-            let hzm = BitMat::try_from_csr(nrows_z, ncols, &indptr_z, &indices_z)?;
-            let (lx, lz) = BitMat::css_logicals(&hxm, &hzm)?;
+            let (lx, lz) = BitMat::css_logicals_from_csr(
+                nrows_x, ncols, &indptr_x, &indices_x, nrows_z, &indptr_z, &indices_z,
+            )?;
             let k = lx.nrows();
-            let (lx_ptr, lx_idx) = lx.to_csr_parts();
-            let (lz_ptr, lz_idx) = lz.to_csr_parts();
+            let (lx_ptr, lx_idx) = lx.try_to_csr_parts()?;
+            let (lz_ptr, lz_idx) = lz.try_to_csr_parts()?;
             Ok((k, lx_ptr, lx_idx, lz_ptr, lz_idx))
         })
         .map_err(gf2_err_to_py)?;

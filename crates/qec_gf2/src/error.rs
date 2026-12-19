@@ -11,6 +11,8 @@ pub enum Gf2Error {
     Value(String),
     /// A matrix expected to be invertible over GF(2) is singular.
     Singular(String),
+    /// Memory allocation failed while constructing or operating on a matrix.
+    Memory(String),
 }
 
 impl fmt::Display for Gf2Error {
@@ -19,7 +21,8 @@ impl fmt::Display for Gf2Error {
             Self::Shape(message)
             | Self::Index(message)
             | Self::Value(message)
-            | Self::Singular(message) => write!(f, "{message}"),
+            | Self::Singular(message)
+            | Self::Memory(message) => write!(f, "{message}"),
         }
     }
 }

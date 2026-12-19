@@ -457,6 +457,10 @@ def css_logicals(hx: Any, hz: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8]
     - ``Lx @ Hz.T == 0 (mod 2)``
     - ``Lz @ Hx.T == 0 (mod 2)``
     - ``Lx @ Lz.T == I_k (mod 2)``
+
+    The returned bases depend only on ``(rowspace(Hx), rowspace(Hz))`` and
+    additionally satisfy ``Lx|_{F_Z} = e_L`` and ``Lz|_{P_Z} = 0``, where
+    ``P_Z`` and ``F_Z`` are the pivot and free columns of ``rref(Hz)``.
     """
     hx_d = as_binary_dense(hx)
     hz_d = as_binary_dense(hz)
@@ -469,8 +473,9 @@ def css_logicals_csr(hx: Any, hz: Any) -> tuple[sp.csr_matrix, sp.csr_matrix]:
     """Compute canonical dual CSS logical operator bases ``(Lx, Lz)`` in canonical binary CSR.
 
     Returns the exact same dual-complement RREF basis as :func:`css_logicals`, while
-    avoiding dense ``(m, n)`` and ``(k, n)`` intermediate allocations when the compiled
-    Rust backend is active.
+    avoiding ``uint8`` dense ``(m, n)`` and ``(k, n)`` intermediate allocations when
+    the compiled Rust backend is active (the Rust backend operates on bit-packed
+    ``BitMat`` buffers).
     """
     hx_csr = as_binary_csr(hx)
     hz_csr = as_binary_csr(hz)

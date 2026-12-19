@@ -394,9 +394,26 @@ fn bitmat_csr_round_trip_and_errors() {
         BitMat::try_from_csr(1, 3, &[0, 1], &[3]),
         Err(Gf2Error::Index(_))
     ));
+    for &ncols in &[0usize, 1, 64, 65, 128] {
+        assert!(matches!(
+            BitMat::try_from_csr(usize::MAX, ncols, &[], &[]),
+            Err(Gf2Error::Shape(_))
+        ));
+    }
+
+    // Unreasonably huge ncols returns Gf2Error::Memory cleanly instead of aborting.
+    let huge_n = usize::MAX / 4;
+    let hx_huge = BitMat::try_from_csr(0, huge_n, &[0], &[]).unwrap();
+    let hz_huge = BitMat::try_from_csr(0, huge_n, &[0], &[]).unwrap();
     assert!(matches!(
-        BitMat::try_from_csr(usize::MAX, 128, &[], &[]),
-        Err(Gf2Error::Shape(_))
+        BitMat::css_logicals(&hx_huge, &hz_huge),
+        Err(Gf2Error::Memory(_))
+    ));
+    let hx_max = BitMat::try_from_csr(0, usize::MAX, &[0], &[]).unwrap();
+    let hz_max = BitMat::try_from_csr(0, usize::MAX, &[0], &[]).unwrap();
+    assert!(matches!(
+        BitMat::css_logicals(&hx_max, &hz_max),
+        Err(Gf2Error::Memory(_))
     ));
 }
 
