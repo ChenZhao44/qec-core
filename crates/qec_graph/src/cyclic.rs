@@ -157,6 +157,16 @@ impl CyclicParityCheck {
         self.column_slots.len()
     }
 
+    #[inline]
+    pub(crate) fn base_row_degree(&self, row: usize) -> usize {
+        self.row_slots[row].len()
+    }
+
+    #[inline]
+    pub(crate) fn base_col_degree(&self, column: usize) -> usize {
+        self.column_slots[column].len()
+    }
+
     /// `(block column, shift)` of a base row's terms: block columns
     /// ascending, each block's normalized shifts ascending.
     pub fn base_row(&self, row: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -166,7 +176,62 @@ impl CyclicParityCheck {
     }
 
     #[inline]
+    fn row_variable(&self, coordinate: usize, block: &Block, ordinal: usize) -> usize {
+        let shift = if block.shifts.len() == 1 {
+            block.shifts[0]
+        } else {
+            let pivot = block
+                .shifts
+                .partition_point(|&s| s < self.lift - coordinate);
+            let index = pivot + ordinal;
+            let index = if index >= block.shifts.len() {
+                index - block.shifts.len()
+            } else {
+                index
+            };
+            block.shifts[index]
+        };
+        let column = if shift >= self.lift - coordinate {
+            shift - (self.lift - coordinate)
+        } else {
+            coordinate + shift
+        };
+        block.column * self.lift + column
+    }
+
+    #[inline]
+    fn column_check(&self, coordinate: usize, block: &Block, ordinal: usize) -> usize {
+        let shift = if block.shifts.len() == 1 {
+            block.shifts[0]
+        } else {
+            let pivot = block.shifts.partition_point(|&s| s <= coordinate);
+            let index = if ordinal < pivot {
+                pivot - 1 - ordinal
+            } else {
+                block.shifts.len() - 1 - (ordinal - pivot)
+            };
+            block.shifts[index]
+        };
+        let row = if coordinate >= shift {
+            coordinate - shift
+        } else {
+            self.lift - (shift - coordinate)
+        };
+        block.row * self.lift + row
+    }
+
+    #[inline]
     fn column_address(&self, coordinate: usize, block: &Block, ordinal: usize) -> (usize, usize) {
+        if block.shifts.len() == 1 {
+            let shift = block.shifts[0];
+            let row = if coordinate >= shift {
+                coordinate - shift
+            } else {
+                self.lift - (shift - coordinate)
+            };
+            let check = block.row * self.lift + row;
+            return (check, self.check_offsets[check] + block.row_start);
+        }
         let pivot = block.shifts.partition_point(|&s| s <= coordinate);
         let index = if ordinal < pivot {
             pivot - 1 - ordinal
@@ -231,31 +296,32 @@ impl TannerGraph for CyclicParityCheck {
         let base_row = check / self.lift;
         let coordinate = check % self.lift;
         let (id, ordinal) = self.row_slots[base_row][edge - self.check_offsets[check]];
-        let block = &self.blocks[id];
-        let pivot = block
-            .shifts
-            .partition_point(|&s| s < self.lift - coordinate);
-        let index = pivot + ordinal;
-        let index = if index >= block.shifts.len() {
-            index - block.shifts.len()
-        } else {
-            index
-        };
-        let shift = block.shifts[index];
-        let column = if shift >= self.lift - coordinate {
-            shift - (self.lift - coordinate)
-        } else {
-            coordinate + shift
-        };
-        block.column * self.lift + column
+        self.row_variable(coordinate, &self.blocks[id], ordinal)
+    }
+
+    #[inline]
+    fn check_variables(&self, check: usize) -> impl Iterator<Item = usize> + '_ {
+        let base_row = check / self.lift;
+        let coordinate = check % self.lift;
+        self.row_slots[base_row]
+            .iter()
+            .map(move |&(id, ordinal)| self.row_variable(coordinate, &self.blocks[id], ordinal))
     }
 
     #[inline]
     fn variable_check(&self, variable: usize, edge: usize) -> usize {
         let (id, ordinal) =
             self.column_slots[variable / self.lift][edge - self.variable_offsets[variable]];
-        self.column_address(variable % self.lift, &self.blocks[id], ordinal)
-            .0
+        self.column_check(variable % self.lift, &self.blocks[id], ordinal)
+    }
+
+    #[inline]
+    fn variable_checks_iter(&self, variable: usize) -> impl Iterator<Item = usize> + '_ {
+        let base_col = variable / self.lift;
+        let coordinate = variable % self.lift;
+        self.column_slots[base_col]
+            .iter()
+            .map(move |&(id, ordinal)| self.column_check(coordinate, &self.blocks[id], ordinal))
     }
 
     #[inline]

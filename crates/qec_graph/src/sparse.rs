@@ -113,11 +113,63 @@ impl SparseParityCheck {
 
     /// Build directly from a [`SparseBinaryMatrix`].
     pub fn from_binary_matrix(mat: &SparseBinaryMatrix) -> Result<Self, GraphError> {
-        let mut check_to_vars = try_vec_with_capacity(mat.rows())?;
-        for r in 0..mat.rows() {
-            check_to_vars.push(mat.row(r).iter().map(|&c| c as usize).collect());
+        Self::from_sorted_rows(
+            mat.rows(),
+            mat.cols(),
+            mat.nnz(),
+            (0..mat.rows()).map(|r| mat.row(r).iter().map(|&c| c as usize)),
+        )
+    }
+
+    /// Build from an iterator of checks whose variable indices are already strictly
+    /// ascending and `< num_variables` (validated without re-sorting).
+    pub(crate) fn from_sorted_rows<R>(
+        num_checks: usize,
+        num_variables: usize,
+        edges_hint: usize,
+        rows: impl Iterator<Item = R>,
+    ) -> Result<Self, GraphError>
+    where
+        R: IntoIterator<Item = usize>,
+    {
+        let check_offsets_len = num_checks
+            .checked_add(1)
+            .ok_or_else(|| GraphError::Shape("num_checks overflow".to_string()))?;
+        let mut check_offsets = try_vec_with_capacity(check_offsets_len)?;
+        check_offsets.push(0);
+        let mut check_vars = try_vec_with_capacity(edges_hint)?;
+        for (check, row) in rows.enumerate() {
+            if check >= num_checks {
+                return Err(GraphError::Shape(format!(
+                    "row count exceeds declared num_checks {num_checks}"
+                )));
+            }
+            let mut prev: Option<usize> = None;
+            for var in row {
+                if var >= num_variables {
+                    return Err(GraphError::Index(format!(
+                        "parity-check variable index {var} in check {check} exceeds number of variables {num_variables}"
+                    )));
+                }
+                if let Some(p) = prev {
+                    if var <= p {
+                        return Err(GraphError::Index(format!(
+                            "parity-check variable index {var} in check {check} is not strictly ascending"
+                        )));
+                    }
+                }
+                prev = Some(var);
+                check_vars.push(var);
+            }
+            check_offsets.push(check_vars.len());
         }
-        Self::from_check_to_vars(mat.cols(), check_to_vars)
+        if check_offsets.len() != check_offsets_len {
+            return Err(GraphError::Shape(format!(
+                "row count {} does not match declared num_checks {num_checks}",
+                check_offsets.len() - 1
+            )));
+        }
+        Self::finish_from_csr(num_checks, num_variables, check_offsets, check_vars)
     }
 
     /// Build from per-check variable lists (unsorted allowed; duplicate entries cancel mod 2).
@@ -129,9 +181,6 @@ impl SparseParityCheck {
         let check_offsets_len = num_checks
             .checked_add(1)
             .ok_or_else(|| GraphError::Shape("num_checks overflow".to_string()))?;
-        let var_offsets_len = num_variables
-            .checked_add(1)
-            .ok_or_else(|| GraphError::Shape("num_variables overflow".to_string()))?;
         let mut check_offsets = try_vec_with_capacity(check_offsets_len)?;
         check_offsets.push(0);
         let mut check_vars = Vec::new();
@@ -156,7 +205,18 @@ impl SparseParityCheck {
             }
             check_offsets.push(check_vars.len());
         }
+        Self::finish_from_csr(num_checks, num_variables, check_offsets, check_vars)
+    }
 
+    fn finish_from_csr(
+        num_checks: usize,
+        num_variables: usize,
+        check_offsets: Vec<usize>,
+        check_vars: Vec<usize>,
+    ) -> Result<Self, GraphError> {
+        let var_offsets_len = num_variables
+            .checked_add(1)
+            .ok_or_else(|| GraphError::Shape("num_variables overflow".to_string()))?;
         // CSC, variable-major, scattered from CSR positions by counting sort:
         // checks stay in strictly ascending order per variable.
         let edges = check_vars.len();
@@ -315,6 +375,10 @@ impl SparseParityCheck {
 }
 
 impl TannerGraph for SparseParityCheck {
+    fn as_sparse(&self) -> Option<&SparseParityCheck> {
+        Some(self)
+    }
+
     fn num_checks(&self) -> usize {
         self.num_checks
     }
@@ -349,8 +413,18 @@ impl TannerGraph for SparseParityCheck {
     }
 
     #[inline]
+    fn check_variables(&self, check: usize) -> impl Iterator<Item = usize> + '_ {
+        self.check_neighbors(check).iter().copied()
+    }
+
+    #[inline]
     fn variable_check(&self, _variable: usize, edge: usize) -> usize {
         self.variable_checks[edge]
+    }
+
+    #[inline]
+    fn variable_checks_iter(&self, variable: usize) -> impl Iterator<Item = usize> + '_ {
+        self.variable_neighbors(variable).iter().copied()
     }
 
     #[inline]

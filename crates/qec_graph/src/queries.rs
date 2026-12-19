@@ -30,12 +30,22 @@ pub fn degree_distribution(
     graph: &impl TannerGraph,
 ) -> (BTreeMap<usize, usize>, BTreeMap<usize, usize>) {
     let mut check_hist = BTreeMap::new();
-    for deg in check_degrees(graph) {
-        *check_hist.entry(deg).or_insert(0) += 1;
-    }
     let mut var_hist = BTreeMap::new();
-    for deg in variable_degrees(graph) {
-        *var_hist.entry(deg).or_insert(0) += 1;
+    if let Some(cyc) = graph.as_cyclic() {
+        let lift = cyc.lift();
+        for br in 0..cyc.num_base_rows() {
+            *check_hist.entry(cyc.base_row_degree(br)).or_insert(0) += lift;
+        }
+        for bc in 0..cyc.num_base_columns() {
+            *var_hist.entry(cyc.base_col_degree(bc)).or_insert(0) += lift;
+        }
+        return (check_hist, var_hist);
+    }
+    for w in graph.check_offsets().windows(2) {
+        *check_hist.entry(w[1] - w[0]).or_insert(0) += 1;
+    }
+    for w in graph.variable_offsets().windows(2) {
+        *var_hist.entry(w[1] - w[0]).or_insert(0) += 1;
     }
     (check_hist, var_hist)
 }
@@ -178,50 +188,159 @@ pub fn count_four_cycles(graph: &impl TannerGraph) -> u128 {
         return 0;
     }
 
+    if let Some(cyc) = graph.as_cyclic() {
+        let lift = cyc.lift();
+        let c_work: u128 = (0..cyc.num_base_rows())
+            .map(|br| {
+                let d = cyc.base_row_degree(br) as u128;
+                d * d
+            })
+            .sum();
+        let v_work: u128 = (0..cyc.num_base_columns())
+            .map(|bc| {
+                let d = cyc.base_col_degree(bc) as u128;
+                d * d
+            })
+            .sum();
+        let mut incident_sum: u128 = 0;
+        if v_work <= c_work {
+            let mut counts = vec![0usize; m];
+            let mut touched = Vec::new();
+            for br in 0..cyc.num_base_rows() {
+                let c1 = br * lift;
+                for v in cyc.check_variables(c1) {
+                    for c2 in cyc.variable_checks_iter(v) {
+                        if c2 != c1 {
+                            if counts[c2] == 0 {
+                                touched.push(c2);
+                            }
+                            counts[c2] += 1;
+                        }
+                    }
+                }
+                for &c2 in &touched {
+                    let s = counts[c2] as u128;
+                    incident_sum += s * (s - 1) / 2;
+                    counts[c2] = 0;
+                }
+                touched.clear();
+            }
+        } else {
+            let mut counts = vec![0usize; n];
+            let mut touched = Vec::new();
+            for bc in 0..cyc.num_base_columns() {
+                let v1 = bc * lift;
+                for c in cyc.variable_checks_iter(v1) {
+                    for v2 in cyc.check_variables(c) {
+                        if v2 != v1 {
+                            if counts[v2] == 0 {
+                                touched.push(v2);
+                            }
+                            counts[v2] += 1;
+                        }
+                    }
+                }
+                for &v2 in &touched {
+                    let s = counts[v2] as u128;
+                    incident_sum += s * (s - 1) / 2;
+                    counts[v2] = 0;
+                }
+                touched.clear();
+            }
+        }
+        let doubled = incident_sum * (lift as u128);
+        debug_assert_eq!(doubled % 2, 0);
+        return doubled / 2;
+    }
+
     let mut total: u128 = 0;
     if count_four_cycles_uses_check_pairs(graph) {
         // For each check c1, accumulate shared variable count with c2 > c1.
         let mut counts = vec![0usize; m];
         let mut touched = Vec::new();
-        for c1 in 0..m {
-            for v in graph.check_variables(c1) {
-                for c2 in graph.variable_checks_iter(v) {
-                    if c2 > c1 {
+        if let Some(sp) = graph.as_sparse() {
+            for c1 in 0..m {
+                for &v in sp.check_neighbors(c1) {
+                    for &c2 in sp.variable_neighbors(v).iter().rev() {
+                        if c2 <= c1 {
+                            break;
+                        }
                         if counts[c2] == 0 {
                             touched.push(c2);
                         }
                         counts[c2] += 1;
                     }
                 }
+                for &c2 in &touched {
+                    let s = counts[c2] as u128;
+                    total += s * (s - 1) / 2;
+                    counts[c2] = 0;
+                }
+                touched.clear();
             }
-            for &c2 in &touched {
-                let s = counts[c2] as u128;
-                total += s * (s - 1) / 2;
-                counts[c2] = 0;
+        } else {
+            for c1 in 0..m {
+                for v in graph.check_variables(c1) {
+                    for c2 in graph.variable_checks_iter(v) {
+                        if c2 > c1 {
+                            if counts[c2] == 0 {
+                                touched.push(c2);
+                            }
+                            counts[c2] += 1;
+                        }
+                    }
+                }
+                for &c2 in &touched {
+                    let s = counts[c2] as u128;
+                    total += s * (s - 1) / 2;
+                    counts[c2] = 0;
+                }
+                touched.clear();
             }
-            touched.clear();
         }
     } else {
         // For each variable v1, accumulate shared check count with v2 > v1.
         let mut counts = vec![0usize; n];
         let mut touched = Vec::new();
-        for v1 in 0..n {
-            for c in graph.variable_checks_iter(v1) {
-                for v2 in graph.check_variables(c) {
-                    if v2 > v1 {
+        if let Some(sp) = graph.as_sparse() {
+            for v1 in 0..n {
+                for &c in sp.variable_neighbors(v1) {
+                    for &v2 in sp.check_neighbors(c).iter().rev() {
+                        if v2 <= v1 {
+                            break;
+                        }
                         if counts[v2] == 0 {
                             touched.push(v2);
                         }
                         counts[v2] += 1;
                     }
                 }
+                for &v2 in &touched {
+                    let s = counts[v2] as u128;
+                    total += s * (s - 1) / 2;
+                    counts[v2] = 0;
+                }
+                touched.clear();
             }
-            for &v2 in &touched {
-                let s = counts[v2] as u128;
-                total += s * (s - 1) / 2;
-                counts[v2] = 0;
+        } else {
+            for v1 in 0..n {
+                for c in graph.variable_checks_iter(v1) {
+                    for v2 in graph.check_variables(c) {
+                        if v2 > v1 {
+                            if counts[v2] == 0 {
+                                touched.push(v2);
+                            }
+                            counts[v2] += 1;
+                        }
+                    }
+                }
+                for &v2 in &touched {
+                    let s = counts[v2] as u128;
+                    total += s * (s - 1) / 2;
+                    counts[v2] = 0;
+                }
+                touched.clear();
             }
-            touched.clear();
         }
     }
     total
@@ -272,26 +391,36 @@ pub fn girth_bounded_cancellable<E>(
 
     // Every simple cycle in a bipartite graph visits both partitions equally,
     // so running BFS from every vertex in the smaller partition finds the exact girth.
+    // For quasi-cyclic graphs, shift invariance reduces the sources to one
+    // representative (coordinate 0) per base node on the smaller side.
     let start_from_checks = m <= n;
     let total_nodes = m + n;
     let mut dist = vec![usize::MAX; total_nodes];
-    let mut parent = vec![usize::MAX; total_nodes];
     let mut visited = Vec::new();
-    let mut queue = VecDeque::new();
+    let mut queue = Vec::new();
     let mut best = limit.saturating_add(1);
 
-    let starts = if start_from_checks {
-        0..m
+    let (start_count, start_base, start_stride) = if let Some(cyc) = graph.as_cyclic() {
+        let lift = cyc.lift();
+        if start_from_checks {
+            (cyc.num_base_rows(), 0usize, lift)
+        } else {
+            (cyc.num_base_columns(), m, lift)
+        }
+    } else if start_from_checks {
+        (m, 0usize, 1usize)
     } else {
-        m..total_nodes
+        (n, m, 1usize)
     };
-    for (step, src) in starts.enumerate() {
+
+    for step in 0..start_count {
         if step > 0 && (step & 255) == 0 {
             check_cancel()?;
         }
         if best == 4 {
             break;
         }
+        let src = start_base + step * start_stride;
         // Skip degree <= 1 nodes: they cannot lie on any simple cycle.
         let deg = if src < m {
             graph.check_offsets()[src + 1] - graph.check_offsets()[src]
@@ -304,47 +433,54 @@ pub fn girth_bounded_cancellable<E>(
         }
 
         dist[src] = 0;
-        parent[src] = usize::MAX;
         visited.push(src);
-        queue.push_back(src);
+        queue.push(src);
+        let mut head = 0usize;
 
-        while let Some(u) = queue.pop_front() {
+        'bfs: while head < queue.len() {
+            let u = queue[head];
+            head += 1;
             let du = dist[u];
-            // Any cycle closed from level `du` has length >= 2*(du + 1) when
-            // discovering a same/next-level collision (and >= 2*du when revisiting du-1,
-            // which was already seen from du-1). Stop expanding once no shorter cycle exists.
-            if du.saturating_mul(2).saturating_add(2) >= best {
-                continue;
+            let cand_cycle = du.saturating_mul(2).saturating_add(2);
+            // BFS visits vertices in non-decreasing order of `du`: once no cycle
+            // closed from level `du` can beat `best`, nothing left in `queue` can either.
+            if cand_cycle >= best {
+                break;
             }
+            let next_d = du + 1;
+            let enqueue_next = next_d.saturating_mul(2).saturating_add(2) < best;
             if u < m {
                 for v in graph.check_variables(u) {
                     let w = m + v;
-                    if w == parent[u] {
-                        continue;
-                    }
-                    if dist[w] == usize::MAX {
-                        dist[w] = du + 1;
-                        parent[w] = u;
+                    let dw = dist[w];
+                    if dw == usize::MAX {
+                        dist[w] = next_d;
                         visited.push(w);
-                        queue.push_back(w);
-                    } else if parent[w] != u {
-                        best = best.min(du + dist[w] + 1);
+                        if enqueue_next {
+                            queue.push(w);
+                        }
+                    } else if dw > du {
+                        // In a simple bipartite graph, dw == du + 1 closes a cycle of
+                        // length <= 2*du + 2 < best; no remaining vertex in this BFS can
+                        // produce a shorter cycle.
+                        best = cand_cycle;
+                        break 'bfs;
                     }
                 }
             } else {
                 let v = u - m;
                 for c in graph.variable_checks_iter(v) {
                     let w = c;
-                    if w == parent[u] {
-                        continue;
-                    }
-                    if dist[w] == usize::MAX {
-                        dist[w] = du + 1;
-                        parent[w] = u;
+                    let dw = dist[w];
+                    if dw == usize::MAX {
+                        dist[w] = next_d;
                         visited.push(w);
-                        queue.push_back(w);
-                    } else if parent[w] != u {
-                        best = best.min(du + dist[w] + 1);
+                        if enqueue_next {
+                            queue.push(w);
+                        }
+                    } else if dw > du {
+                        best = cand_cycle;
+                        break 'bfs;
                     }
                 }
             }
@@ -353,7 +489,6 @@ pub fn girth_bounded_cancellable<E>(
         queue.clear();
         for &node in &visited {
             dist[node] = usize::MAX;
-            parent[node] = usize::MAX;
         }
         visited.clear();
     }
