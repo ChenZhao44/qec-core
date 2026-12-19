@@ -13,6 +13,7 @@ use qec_graph::{
     check_degrees, connected_components, count_four_cycles, degree_distribution,
     girth_bounded_cancellable, induced_subgraph, variable_degrees, CyclicParityCheck, FiniteGroup,
     GraphError, GroupAlgebraParityCheck, GroupBlock, Side, SparseParityCheck, TannerGraph,
+    MAX_TABLE_ORDER,
 };
 
 type PyArray1I64<'py> = Bound<'py, PyArray1<i64>>;
@@ -1125,8 +1126,13 @@ fn extract_mul_table_2d(obj: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<u32>)> {
                         "mul_table must be a nonempty square 2D array, got shape ({nrows}, {ncols})"
                     )));
                 }
+                if nrows > MAX_TABLE_ORDER {
+                    return Err(PyMemoryError::new_err(format!(
+                        "group table order {nrows} exceeds maximum {MAX_TABLE_ORDER}"
+                    )));
+                }
                 let mut out = Vec::new();
-                out.try_reserve_exact(nrows.saturating_mul(ncols))
+                out.try_reserve_exact(nrows * ncols)
                     .map_err(|_| PyMemoryError::new_err("failed to allocate mul_table"))?;
                 for &v in view.iter() {
                     if v < 0 {
@@ -1153,8 +1159,13 @@ fn extract_mul_table_2d(obj: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<u32>)> {
                         "mul_table must be a nonempty square 2D array, got shape ({nrows}, {ncols})"
                     )));
                 }
+                if nrows > MAX_TABLE_ORDER {
+                    return Err(PyMemoryError::new_err(format!(
+                        "group table order {nrows} exceeds maximum {MAX_TABLE_ORDER}"
+                    )));
+                }
                 let mut out = Vec::new();
-                out.try_reserve_exact(nrows.saturating_mul(ncols))
+                out.try_reserve_exact(nrows * ncols)
                     .map_err(|_| PyMemoryError::new_err("failed to allocate mul_table"))?;
                 for &v in view.iter() {
                     let u = u32::try_from(v).map_err(|_| {
@@ -1379,9 +1390,20 @@ impl PyFiniteGroup {
     fn wrap_for_cls(cls: &Bound<'_, PyType>, inner: Arc<FiniteGroup>) -> PyResult<Py<PyAny>> {
         let py = cls.py();
         let raw = Py::new(py, PyFiniteGroup { inner })?;
+        if cls.hasattr("_from_inner")? {
+            return Ok(cls.call_method1("_from_inner", (raw,))?.unbind());
+        }
         let kwargs = PyDict::new(py);
-        kwargs.set_item("_inner", raw)?;
-        let obj = cls.call((), Some(&kwargs))?;
+        kwargs.set_item("_inner", raw.bind(py))?;
+        let obj = cls.call_method("__new__", (cls,), Some(&kwargs))?;
+        let object_init = py
+            .import("builtins")?
+            .getattr("object")?
+            .getattr("__init__")?;
+        let cls_init = cls.getattr("__init__")?;
+        if !cls_init.is(&object_init) {
+            obj.call_method0("__init__")?;
+        }
         Ok(obj.unbind())
     }
 }
@@ -1392,6 +1414,11 @@ fn _unpickle_finite_group(
     kind: &str,
     payload: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
+    if !cls.is_subclass_of::<PyFiniteGroup>()? {
+        return Err(PyTypeError::new_err(
+            "cls must be FiniteGroup or a subclass",
+        ));
+    }
     match kind {
         "abelian" => PyFiniteGroup::abelian(cls, payload),
         "table" => PyFiniteGroup::from_mul_table(cls, cls.py(), payload),
@@ -1720,9 +1747,24 @@ impl PyGroupAlgebraParityCheck {
     ) -> PyResult<Py<PyAny>> {
         let py = cls.py();
         let raw = Py::new(py, PyGroupAlgebraParityCheck { inner })?;
+        if cls.hasattr("_from_inner")? {
+            return Ok(cls.call_method1("_from_inner", (raw,))?.unbind());
+        }
         let kwargs = PyDict::new(py);
-        kwargs.set_item("_inner", raw)?;
-        let obj = cls.call((), Some(&kwargs))?;
+        kwargs.set_item("_inner", raw.bind(py))?;
+        let obj = cls.call_method("__new__", (cls,), Some(&kwargs))?;
+        let object_init = py
+            .import("builtins")?
+            .getattr("object")?
+            .getattr("__init__")?;
+        let cls_init = cls.getattr("__init__")?;
+        if !cls_init.is(&object_init) {
+            let borrowed = raw.borrow(py);
+            obj.call_method1(
+                "__init__",
+                (borrowed.group(), borrowed.block_shape(), borrowed.blocks()),
+            )?;
+        }
         Ok(obj.unbind())
     }
 }

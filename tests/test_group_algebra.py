@@ -287,3 +287,154 @@ def test_hypothesis_oracle_transpose_cyclic_and_quotient(
         for r_g in range(n):
             phi_r[i * n + r_g, i * qn + int(proj[r_g])] = 1
     assert np.array_equal((oracle @ phi_c) % 2, (phi_r @ qmat.to_dense()) % 2)
+
+
+class _SubFG(FiniteGroup):
+    extra: list[int]
+
+    def __init__(self) -> None:
+        self.tag = "fg-init"
+
+
+class _SubGA(GroupAlgebraParityCheck):
+    extra: dict[str, int]
+
+    def __init__(self, group: object, block_shape: object, blocks: object) -> None:
+        super().__init__(group, block_shape, blocks)  # type: ignore[arg-type]
+        self.tag = "ga-init"
+
+
+def test_subclasses_pickle_protocols_and_mixed_bool_rejection() -> None:
+    # B1 regression: subclasses with custom __init__ work through every constructor and unpickle
+    fg_c = _SubFG.cyclic(4)
+    assert type(fg_c) is _SubFG and fg_c.tag == "fg-init"
+    fg_a = _SubFG.abelian([2, 2])
+    assert type(fg_a) is _SubFG and fg_a.tag == "fg-init"
+    fg_t = _SubFG.from_mul_table(_dihedral_table(3))
+    assert type(fg_t) is _SubFG and fg_t.tag == "fg-init"
+    fg_q, _ = fg_t.quotient([0, 1, 2])
+    assert type(fg_q) is _SubFG and fg_q.tag == "fg-init"
+
+    fg_t.extra = [1, 2, 3]  # type: ignore[attr-defined]
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored = pickle.loads(pickle.dumps(fg_t, protocol=proto))
+        assert type(restored) is _SubFG
+        assert restored == fg_t
+        assert restored.extra == [1, 2, 3]
+
+    ga_x, ga_z = _SubGA.two_block(fg_t, [0, 1], [0, 3])
+    assert type(ga_x) is _SubGA and ga_x.tag == "ga-init"
+    assert type(ga_z) is _SubGA and ga_z.tag == "ga-init"
+    ga_re = _SubGA.from_matrix(ga_x.to_dense(), group=fg_t, sides="LR")
+    assert type(ga_re) is _SubGA and ga_re.tag == "ga-init"
+    assert ga_re == ga_x
+    ga_t = ga_x.transpose()
+    assert type(ga_t) is _SubGA and ga_t.tag == "ga-init"
+    ga_q, _ = ga_x.quotient([0, 1, 2])
+    assert type(ga_q) is _SubGA and ga_q.tag == "ga-init"
+
+    ga_x.extra = {"k": 7}  # type: ignore[attr-defined]
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored_ga = pickle.loads(pickle.dumps(ga_x, protocol=proto))
+        assert type(restored_ga) is _SubGA
+        assert restored_ga == ga_x
+        assert restored_ga.extra == {"k": 7}
+
+    # B2 regression: bools mixed with ints in Python lists must be rejected
+    with pytest.raises(TypeError):
+        FiniteGroup.from_mul_table([[0, True], [True, 0]])
+    with pytest.raises(TypeError):
+        FiniteGroup.from_mul_table([[0, np.True_], [np.True_, 0]])
+    # Pure int Python list works
+    z2 = FiniteGroup.from_mul_table([[0, 1], [1, 0]])
+    assert z2.order == 2
+
+    # Non-contiguous, Fortran-order, strided, and big-endian tables
+    d4_tbl = _dihedral_table(4)
+    g_c = FiniteGroup.from_mul_table(d4_tbl)
+    assert FiniteGroup.from_mul_table(np.asfortranarray(d4_tbl)) == g_c
+    padded = np.zeros((16, 16), dtype=np.int64)
+    padded[::2, ::2] = d4_tbl
+    assert FiniteGroup.from_mul_table(padded[::2, ::2]) == g_c
+    assert FiniteGroup.from_mul_table(d4_tbl.astype(">i8")) == g_c
+
+
+def test_from_matrix_edge_cases_and_right_coset_lift() -> None:
+    d6 = FiniteGroup.from_mul_table(_dihedral_table(6))
+    r, s, sr = 1, 6, 7
+    rs = d6.mul(r, s)
+
+    # Positive non-central right-coset mixed [L|R] lift at Python level
+    hx, hz = GroupAlgebraParityCheck.two_block(d6, [s, rs], [0, s, sr])
+    lift_r = hx.to_cyclic(r, cosets="right")
+    assert lift_r.cosets == "right"
+    assert lift_r.check.lift == 6
+    assert np.array_equal(
+        lift_r.check.to_dense(),
+        hx.to_dense()[np.ix_(lift_r.check_perm, lift_r.variable_perm)],
+    )
+    lift_zr = hz.to_cyclic_with_variable_generators(lift_r.variable_generators, lift_r.cosets)
+    assert np.array_equal(lift_zr.variable_perm, lift_r.variable_perm)
+
+    # from_matrix accepts raw _core.SparseParityCheck and CyclicParityCheck
+    raw_sp = _core.SparseParityCheck.from_check_to_vars(
+        hx.num_variables,
+        [hx.to_sparse().check_neighbors(c) for c in range(hx.num_checks)],
+    )
+    assert GroupAlgebraParityCheck.from_matrix(raw_sp, group=d6, sides="LR") == hx
+    cyc = CyclicParityCheck([[[0, 2]]], lift=5)
+    c5 = FiniteGroup.cyclic(5)
+    ga_cyc = GroupAlgebraParityCheck.from_matrix(cyc, group=c5, sides="L")
+    assert np.array_equal(ga_cyc.to_dense(), cyc.to_dense())
+
+    # from_matrix error paths
+    with pytest.raises(TypeError):
+        GroupAlgebraParityCheck.from_matrix(hx.to_dense(), group=None, sides="LR")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        GroupAlgebraParityCheck.from_matrix(hx.to_dense(), group=d6, sides=b"LR")
+    with pytest.raises(ValueError):
+        GroupAlgebraParityCheck.from_matrix(np.zeros((0, 0), dtype=np.uint8), group=d6, sides="L")
+    with pytest.raises(ValueError):
+        GroupAlgebraParityCheck.from_matrix(np.zeros((5, 12), dtype=np.uint8), group=d6, sides="L")
+    with pytest.raises(ValueError):
+        GroupAlgebraParityCheck.from_matrix(hx.to_dense(), group=d6, sides="L")
+
+    # _unpickle_finite_group rejects non-FiniteGroup class
+    with pytest.raises(TypeError):
+        _core._unpickle_finite_group(dict, "abelian", [2])  # type: ignore[arg-type]
+
+
+_D6_TABLE = _dihedral_table(6)
+_D6 = FiniteGroup.from_mul_table(_D6_TABLE)
+_AB34 = FiniteGroup.abelian([3, 4])
+_AB34_TABLE = _AB34.to_mul_table().astype(np.int64)
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    which=st.sampled_from(["d6", "ab34"]),
+    data=st.data(),
+)
+def test_hypothesis_d6_and_abelian_two_block(which: str, data: st.DataObject) -> None:
+    g, tbl = (_D6, _D6_TABLE) if which == "d6" else (_AB34, _AB34_TABLE)
+    n = g.order
+    a = data.draw(st.lists(st.integers(0, n - 1), min_size=1, max_size=3))
+    b = data.draw(st.lists(st.integers(0, n - 1), min_size=1, max_size=3))
+    hx, hz = GroupAlgebraParityCheck.two_block(g, a, b)
+    dx = hx.to_dense()
+    dz = hz.to_dense()
+    assert np.array_equal(
+        dx, _dense_group_algebra_oracle(tbl, (1, 2), [(0, 0, "L", a), (0, 1, "R", b)])
+    )
+    assert not np.any((dx.astype(np.int64) @ dz.T.astype(np.int64)) % 2)
+    gen = data.draw(st.integers(0, n - 1))
+    cosets = data.draw(st.sampled_from(["left", "right"]))
+    try:
+        lx = hx.to_cyclic(gen, cosets=cosets)
+    except ValueError:
+        pass
+    else:
+        assert np.array_equal(lx.check.to_dense(), dx[np.ix_(lx.check_perm, lx.variable_perm)])
+        lz = hz.to_cyclic_with_variable_generators(lx.variable_generators, lx.cosets)
+        assert np.array_equal(lz.variable_perm, lx.variable_perm)
+        assert np.array_equal(lz.check.to_dense(), dz[np.ix_(lz.check_perm, lz.variable_perm)])

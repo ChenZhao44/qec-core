@@ -26,11 +26,13 @@ Core GF(2) linear algebra and foundational primitives for quantum error correcti
 
 | Concept | Convention | Notes |
 |---|---|---|
+| `FiniteGroup.abelian([m_0, ..., m_{r-1}])` | Row-major (`sum c_k * stride_k`), identity `0` | Matches `np.kron`; over abelian groups `R(g) = L(g)` as matrices. |
 | Left action `L(g)` (`side="L"`) | `M[g * c, c] = 1` | Homomorphism: `L(a) L(b) = L(a b)`, `L(g)^T = L(g^{-1})`. Matches `qec-codes.two_block_group_algebra`. |
 | Right action `R(g)` (`side="R"`) | `M[c * g, c] = 1` | Anti-homomorphism: `R(a) R(b) = R(b a)`, `L(a) R(b) = R(b) L(a)`, `R(g)^T = R(g^{-1})`. |
+| `transpose()` / `two_block(G, a, b)` | `a -> a* = sum g^{-1}` (side preserved) | `Hx = [L(a) \| R(b)]`, `Hz = [R(b*) \| L(a*)]`, `Hx @ Hz.T == 0 (mod 2)`. |
 | `CyclicParityCheck` shift `s` | `M[r, (r + s) % n] = 1` | Over `FiniteGroup.cyclic(n)`, `L(g)` corresponds to shift `(-g) % n`. |
 | `bivariate_bicycle(l, m, a, b)` | `S[i, (i + 1) % n] = 1` | Monomial `x^p y^q` equals `L((-p, -q))` over `FiniteGroup.abelian([l, m])` (row-major `p * m + q`). |
-| `CyclicLift` permutations | Gather (`H_lifted = H[np.ix_(check_perm, variable_perm)]`) | `syndrome_lifted = syndrome[check_perm]`; `e_orig[variable_perm] = e_lifted`. |
+| `CyclicLift` (`cosets="left"` / `"right"`) | Gather (`H_lifted = H[np.ix_(check_perm, variable_perm)]`) | `"left"` orders cosets `t * u^k`; `"right"` orders `w^k * t`. `syndrome_lifted = syndrome[check_perm]`; `e_orig[variable_perm] = e_lifted`. |
 
 ## Development
 

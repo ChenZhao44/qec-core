@@ -288,12 +288,24 @@ class FiniteGroup(_core.FiniteGroup):
 
     @classmethod
     def _from_inner(cls: type[_F], raw: _core.FiniteGroup) -> _F:
-        return cast(_F, cls.__new__(cls, _inner=raw))
+        obj = cast(_F, cls.__new__(cls, _inner=raw))
+        if cls.__init__ is not FiniteGroup.__init__:
+            obj.__init__()
+        return obj
 
     @classmethod
     def from_mul_table(cls: type[_F], mul_table: Any) -> _F:
         """Build from a 2D integer Cayley table ``mul_table[a, b] = a * b`` (identity at 0)."""
-        arr = np.asarray(mul_table)
+        if isinstance(mul_table, np.ndarray):
+            arr = mul_table
+        else:
+            obj_arr = np.asarray(mul_table, dtype=object)
+            if obj_arr.ndim != 2:
+                raise ValueError(f"mul_table must be 2D, got shape {obj_arr.shape}")
+            for val in obj_arr.flat:
+                if isinstance(val, (bool, np.bool_)):
+                    raise TypeError("mul_table must contain integers, not bool")
+            arr = np.asarray(mul_table)
         if arr.dtype == np.bool_:
             raise TypeError("mul_table must have integer dtype, not bool")
         if arr.dtype == object:
@@ -302,15 +314,19 @@ class FiniteGroup(_core.FiniteGroup):
             raise TypeError(f"mul_table must have integer dtype, got {arr.dtype}")
         if arr.ndim != 2:
             raise ValueError(f"mul_table must be 2D, got shape {arr.shape}")
+        if arr.dtype.byteorder not in ("=", "|"):
+            arr = arr.astype(arr.dtype.newbyteorder("="))
         return cast(_F, super().from_mul_table(np.ascontiguousarray(arr)))
 
-    def quotient(self, normal: Any) -> tuple[FiniteGroup, NDArray[np.int64]]:
+    def quotient(self: _F, normal: Any) -> tuple[_F, NDArray[np.int64]]:
         """Form the quotient group ``G / N`` and canonical projection ``G -> G/N``."""
         raw_q, proj = super().quotient(normal)
-        return FiniteGroup._from_inner(raw_q), proj
+        return type(self)._from_inner(raw_q), proj
 
 
 def _normalize_sides(sides: Any, block_rows: int, block_cols: int) -> list[list[str]]:
+    if isinstance(sides, (bytes, bytearray)):
+        raise TypeError("sides must be 'L'/'R' strings, not bytes")
     if isinstance(sides, str):
         if len(sides) != block_cols:
             raise ValueError(
@@ -364,12 +380,21 @@ class GroupAlgebraParityCheck(_core.GroupAlgebraParityCheck):
         group: _core.FiniteGroup,
         sides: Any,
     ) -> _G:
-        """Import and verify a dense, sparse, or ``SparseParityCheck`` matrix over ``group``.
+        """Import and verify a dense, sparse, ``SparseParityCheck``, or ``CyclicParityCheck``
+        matrix over ``group``.
 
         ``sides`` may be a 2D ``(block_rows, block_cols)`` grid of ``"L"``/``"R"`` entries,
         or a 1D length-``block_cols`` string/sequence (e.g. ``"LR"``) broadcast across rows.
+        Matrix entries are reduced modulo 2 via :meth:`SparseParityCheck.from_matrix`.
         """
-        sp_h = h if isinstance(h, SparseParityCheck) else SparseParityCheck.from_matrix(h)
+        if not isinstance(group, _core.FiniteGroup):
+            raise TypeError(f"group must be a FiniteGroup, got {type(group).__name__}")
+        if isinstance(h, _core.SparseParityCheck):
+            sp_h = h
+        elif isinstance(h, _core.CyclicParityCheck):
+            sp_h = h.to_sparse()
+        else:
+            sp_h = SparseParityCheck.from_matrix(h)
         order = group.order
         m, n = sp_h.shape
         if m == 0 or n == 0 or m % order != 0 or n % order != 0:
