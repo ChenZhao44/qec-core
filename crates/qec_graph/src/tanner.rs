@@ -13,6 +13,11 @@ pub trait TannerGraph: Clone + Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Optional explicit CSR+CSC topology for direct slice access.
+    fn as_sparse(&self) -> Option<&SparseParityCheck> {
+        None
+    }
+
     fn num_checks(&self) -> usize;
     fn num_variables(&self) -> usize;
     fn num_edges(&self) -> usize;
@@ -80,10 +85,14 @@ pub trait TannerGraph: Clone + Send + Sync + std::fmt::Debug {
 
     /// Materialize an explicit bidirectional CSR+CSC [`SparseParityCheck`].
     fn to_sparse(&self) -> Result<SparseParityCheck, GraphError> {
-        let mut check_to_vars = Vec::with_capacity(self.num_checks());
-        for check in 0..self.num_checks() {
-            check_to_vars.push(self.check_variables(check).collect());
+        if let Some(sparse) = self.as_sparse() {
+            return Ok(sparse.clone());
         }
-        SparseParityCheck::from_check_to_vars(self.num_variables(), check_to_vars)
+        SparseParityCheck::from_sorted_rows(
+            self.num_checks(),
+            self.num_variables(),
+            self.num_edges(),
+            (0..self.num_checks()).map(|check| self.check_variables(check)),
+        )
     }
 }

@@ -290,3 +290,112 @@ fn skewed_four_cycles_uses_linear_side_and_bounded_girth_works() {
     assert_eq!(girth_bounded(&forest, Some(usize::MAX)), None);
     assert_eq!(girth_bounded(&forest, Some(usize::MAX - 1)), None);
 }
+
+#[test]
+fn cyclic_symmetry_queries_match_expanded_sparse_across_orientations_and_lifts() {
+    let mut rng = Rng::new(4242);
+    // Cover lift=1, even/odd lifts, wide/tall/square bases, monomial + multi-shift,
+    // and disconnected orbits (e.g. even lift with even-only shifts).
+    let cases = [
+        (1usize, 1usize, 2usize, true),
+        (1, 2, 2, true),
+        (2, 1, 2, true),
+        (2, 3, 1, true),
+        (3, 2, 1, true),
+        (2, 4, 5, false),
+        (4, 2, 5, false),
+        (2, 4, 8, true),
+        (4, 2, 8, true),
+        (3, 3, 6, true),
+        (3, 5, 7, false),
+        (5, 3, 7, true),
+    ];
+    for &(br, bc, lift, multi) in &cases {
+        for trial in 0..8 {
+            let mut blocks = vec![vec![Vec::new(); bc]; br];
+            for row in &mut blocks {
+                for cell in row.iter_mut() {
+                    let count = if multi {
+                        (rng.next_u64() % 3) as usize
+                    } else {
+                        usize::from(rng.chance(1, 2))
+                    };
+                    for _ in 0..count {
+                        let mut s = (rng.next_u64() as usize) % lift;
+                        // Force disconnected components on even trials with even lift.
+                        if trial % 2 == 0 && lift % 2 == 0 {
+                            s &= !1;
+                        }
+                        cell.push(s as i64);
+                    }
+                }
+            }
+            let cyc = CyclicParityCheck::new(blocks, lift).unwrap();
+            let sp = cyc.to_sparse().unwrap();
+            assert_eq!(sp.to_sparse().unwrap(), sp);
+
+            // Check iterator overrides match expanded sparse neighbors.
+            for c in 0..cyc.num_checks() {
+                let got: Vec<usize> = cyc.check_variables(c).collect();
+                assert_eq!(got, sp.check_neighbors(c));
+            }
+            for v in 0..cyc.num_variables() {
+                let got: Vec<usize> = cyc.variable_checks_iter(v).collect();
+                assert_eq!(got, sp.variable_neighbors(v));
+            }
+
+            assert_eq!(degree_distribution(&cyc), degree_distribution(&sp));
+            assert_eq!(count_four_cycles(&cyc), count_four_cycles(&sp));
+            assert_eq!(girth(&cyc), girth(&sp));
+            for lim in [3usize, 4, 5, 6, 7, 8, 10] {
+                assert_eq!(
+                    girth_bounded(&cyc, Some(lim)),
+                    girth_bounded(&sp, Some(lim)),
+                    "br={br}, bc={bc}, lift={lift}, lim={lim}"
+                );
+            }
+        }
+    }
+
+    // Exercise generic TannerGraph fallback paths (neither as_cyclic nor as_sparse).
+    #[derive(Debug, Clone)]
+    struct GenericWrapper(SparseParityCheck);
+    impl TannerGraph for GenericWrapper {
+        fn num_checks(&self) -> usize {
+            self.0.num_checks()
+        }
+        fn num_variables(&self) -> usize {
+            self.0.num_variables()
+        }
+        fn num_edges(&self) -> usize {
+            self.0.num_edges()
+        }
+        fn max_check_degree(&self) -> usize {
+            self.0.max_check_degree()
+        }
+        fn check_offsets(&self) -> &[usize] {
+            self.0.check_offsets()
+        }
+        fn variable_offsets(&self) -> &[usize] {
+            self.0.variable_offsets()
+        }
+        fn check_variable(&self, check: usize, edge: usize) -> usize {
+            self.0.check_variable(check, edge)
+        }
+        fn variable_check(&self, variable: usize, edge: usize) -> usize {
+            self.0.variable_check(variable, edge)
+        }
+        fn variable_check_edge(&self, variable: usize, edge: usize) -> usize {
+            self.0.variable_check_edge(variable, edge)
+        }
+    }
+
+    let base =
+        SparseParityCheck::from_check_to_vars(4, vec![vec![0, 1, 2], vec![0, 1, 3], vec![2, 3]])
+            .unwrap();
+    let wrapped = GenericWrapper(base.clone());
+    assert_eq!(wrapped.to_sparse().unwrap(), base);
+    assert_eq!(degree_distribution(&wrapped), degree_distribution(&base));
+    assert_eq!(count_four_cycles(&wrapped), count_four_cycles(&base));
+    assert_eq!(girth(&wrapped), girth(&base));
+}
