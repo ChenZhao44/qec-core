@@ -29,7 +29,13 @@ def test_pauli_round_trip_and_weights() -> None:
     assert symplectic.symplectic_weight(np.zeros(0, dtype=np.uint8)) == 0
 
 
-def test_five_qubit_symplectic_logicals() -> None:
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_five_qubit_symplectic_logicals(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> None:
+    if not use_rust:
+        monkeypatch.setattr(gf2, "_core", None)
+    else:
+        pytest.importorskip("qec_core._core")
+
     s = symplectic.pauli_to_symplectic(_five_qubit_paulis())
     lx, lz = symplectic.symplectic_logicals(s)
     assert lx.shape == (1, 10)

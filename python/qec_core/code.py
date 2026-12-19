@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import glob
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -161,8 +163,6 @@ class CSSCode:
                 raise ValueError(
                     "Supplied logicals are not canonical dual pairs: Lx @ Lz.T != I_k (mod 2)"
                 )
-            if self._k is None:
-                self._k = kx
 
         self.name: str = name or f"css_{self.n}"
         self.metadata: dict[str, Any] = dict(metadata) if metadata else {}
@@ -293,14 +293,25 @@ class CSSCode:
             self._fp = qio.css_fingerprint(self._hx, self._hz)
         return self._fp
 
-    def dual(self, *, name: str | None = None) -> CSSCode:
-        """Return the X/Z-swapped dual CSS code."""
+    def dual(
+        self,
+        *,
+        name: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CSSCode:
+        """Return the X/Z-swapped dual CSS code.
+
+        Metadata is not copied automatically because structural keys (such as
+        X/Z gate layers) may be sector-specific; pass ``metadata`` explicitly
+        if needed.
+        """
         return CSSCode(
             self._hz,
             self._hx,
             lx=self._lz,
             lz=self._lx,
             name=name or f"{self.name}_dual",
+            metadata=metadata,
             validate=False,
         )
 
@@ -351,6 +362,7 @@ class CSSCode:
         *,
         name: str | None = None,
         validate: bool = True,
+        require_dual_logicals: bool = True,
     ) -> CSSCode:
         """Load from ``.npz``, from two matrix files ``(path, path_z)``, or a stem/directory."""
         p = Path(path)
@@ -360,10 +372,18 @@ class CSSCode:
                 qio.read_matrix(path_z),
                 name=name or p.stem,
                 validate=validate,
+                require_dual_logicals=require_dual_logicals,
             )
         if p.suffix.lower() == ".npz":
-            return cls.from_npz(p, name=name, validate=validate)
-        cand = sorted(p.iterdir()) if p.is_dir() else sorted(p.parent.glob(p.name + "*"))
+            return cls.from_npz(
+                p,
+                name=name,
+                validate=validate,
+                require_dual_logicals=require_dual_logicals,
+            )
+        cand = (
+            sorted(p.iterdir()) if p.is_dir() else sorted(p.parent.glob(glob.escape(p.name) + "*"))
+        )
         hx_files = [c for c in cand if _looks_like_sector(c.name, "x")]
         hz_files = [c for c in cand if _looks_like_sector(c.name, "z")]
         if len(hx_files) == 1 and len(hz_files) == 1:
@@ -372,11 +392,19 @@ class CSSCode:
                 qio.read_matrix(hz_files[0]),
                 name=name or p.stem,
                 validate=validate,
+                require_dual_logicals=require_dual_logicals,
             )
         raise ValueError(f"Could not find a unique Hx/Hz pair for {path}")
 
     @classmethod
-    def from_any(cls, obj: Any, *, name: str | None = None, validate: bool = True) -> CSSCode:
+    def from_any(
+        cls,
+        obj: Any,
+        *,
+        name: str | None = None,
+        validate: bool = True,
+        require_dual_logicals: bool = True,
+    ) -> CSSCode:
         """Wrap ``obj`` as a :class:`CSSCode`.
 
         Accepts ``CSSCode``, ``(Hx, Hz)`` pair, mapping with ``Hx``/``Hz``, a file/directory
@@ -386,8 +414,13 @@ class CSSCode:
         if isinstance(obj, CSSCode):
             return obj
         if isinstance(obj, (str, Path)):
-            return cls.from_file(obj, name=name, validate=validate)
-        if isinstance(obj, dict):
+            return cls.from_file(
+                obj,
+                name=name,
+                validate=validate,
+                require_dual_logicals=require_dual_logicals,
+            )
+        if isinstance(obj, Mapping):
             low = {str(k).lower(): v for k, v in obj.items()}
             if "hx" not in low or "hz" not in low:
                 raise ValueError("Mapping must contain 'hx' and 'hz' entries")
@@ -396,11 +429,18 @@ class CSSCode:
                 low["hz"],
                 lx=low.get("lx"),
                 lz=low.get("lz"),
-                name=name or obj.get("name"),
+                name=name or low.get("name"),
                 validate=validate,
+                require_dual_logicals=require_dual_logicals,
             )
         if isinstance(obj, (tuple, list)) and len(obj) == 2:
-            return cls(obj[0], obj[1], name=name, validate=validate)
+            return cls(
+                obj[0],
+                obj[1],
+                name=name,
+                validate=validate,
+                require_dual_logicals=require_dual_logicals,
+            )
         for ax, az in (("matrix_x", "matrix_z"), ("hx", "hz"), ("Hx", "Hz"), ("HX", "HZ")):
             if hasattr(obj, ax) and hasattr(obj, az):
                 return cls(
@@ -408,6 +448,7 @@ class CSSCode:
                     getattr(obj, az),
                     name=name or getattr(obj, "name", None),
                     validate=validate,
+                    require_dual_logicals=require_dual_logicals,
                 )
         raise TypeError(f"Cannot interpret {type(obj).__name__} as a CSSCode")
 
@@ -422,12 +463,10 @@ def _looks_like_sector(fname: str, sector: str) -> bool:
     if not f.endswith((".mtx", ".alist", ".npy", ".txt")):
         return False
     stem = f.rsplit(".", 1)[0]
-    return (
-        stem.endswith(sector)
-        or stem.endswith(f"h{sector}")
-        or stem.startswith(f"h{sector}")
-        or f"_{sector}." in f
-        or f"h{sector}_" in f
+    if re.fullmatch(r"(?:.*[_\-.])?l[xz](?:[_\-.].*)?", stem):
+        return False
+    return bool(
+        re.fullmatch(rf"(?:.*[_\-.])?h?{sector}", stem) or re.fullmatch(rf"h{sector}[_\-.].*", stem)
     )
 
 
@@ -540,7 +579,11 @@ class StabilizerCode:
             raise ValueError(f"Expected vector of length 2n={2 * self.n}, got {vec.shape[0]}")
         if not vec.any():
             return False
-        if np.any(symplectic.symplectic_product(self._s, vec)):
+        # Sparse symplectic commutation check: S_x @ u_z + S_z @ u_x == 0 (mod 2).
+        n = self.n
+        twisted = np.concatenate([vec[n:], vec[:n]]).astype(np.int64)
+        syn = self._s.astype(np.int64) @ twisted
+        if np.any(syn & 1):
             return False
         if self._rref_cache is None:
             self._rref_cache = gf2.rref(self._s)

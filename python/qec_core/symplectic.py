@@ -68,8 +68,9 @@ def _as_symplectic_csr(mat: Any) -> sp.csr_matrix:
 def symplectic_product(u: Any, v: Any) -> NDArray[np.uint8]:
     """Matrix of binary symplectic inner products between rows of ``u`` and ``v``.
 
-    Accepts 1D (length ``2n``) or 2D (``r x 2n``) dense or sparse binary inputs.
-    Returns a contiguous ``uint8`` array of shape ``(r_u, r_v)`` with entries in ``{0, 1}``.
+    Accepts 1D dense vectors (length ``2n``) or 2D dense/sparse binary matrices
+    (shape ``(r, 2n)``). Returns a contiguous ``uint8`` array of shape ``(r_u, r_v)``
+    with entries in ``{0, 1}``.
     """
     u_arr = _as_symplectic_2d(u)
     v_arr = _as_symplectic_2d(v)

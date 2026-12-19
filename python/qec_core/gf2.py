@@ -88,7 +88,11 @@ def _to_binary_array(arr: NDArray[Any]) -> NDArray[np.uint8]:
 
 
 def as_binary_dense(mat: Any) -> NDArray[np.uint8]:
-    """Convert a 2D dense array or sparse matrix to a contiguous uint8 0/1 array."""
+    """Convert a 2D dense array or sparse matrix to a contiguous uint8 0/1 array.
+
+    Duplicate entries in sparse inputs (including ``bool`` sparse matrices) cancel
+    modulo 2 rather than saturating via logical OR.
+    """
     if sp.issparse(mat):
         csr = as_binary_csr(mat)
         return np.ascontiguousarray(csr.toarray(), dtype=np.uint8)
@@ -102,7 +106,11 @@ def as_binary_dense(mat: Any) -> NDArray[np.uint8]:
 
 
 def as_binary_csr(mat: Any) -> sp.csr_matrix:
-    """Convert a 2D dense array or sparse matrix to canonical binary CSR (uint8, explicit 1s)."""
+    """Convert a 2D dense array or sparse matrix to canonical binary CSR (uint8, explicit 1s).
+
+    Duplicate entries in sparse inputs (including ``bool`` sparse matrices) cancel
+    modulo 2 rather than saturating via logical OR.
+    """
     if sp.issparse(mat):
         coo = mat.tocoo(copy=True)
         if coo.ndim != 2:
