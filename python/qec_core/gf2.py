@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import scipy.sparse as sp
 from numpy.typing import NDArray
 
 try:
@@ -28,6 +29,7 @@ except ImportError:  # pragma: no cover - fallback when extension is unavailable
     _core = None
 
 __all__ = [
+    "as_binary_csr",
     "as_binary_dense",
     "css_logicals",
     "in_rowspace",
@@ -86,7 +88,14 @@ def _to_binary_array(arr: NDArray[Any]) -> NDArray[np.uint8]:
 
 
 def as_binary_dense(mat: Any) -> NDArray[np.uint8]:
-    """Convert a 2D dense array or sparse matrix to a contiguous uint8 0/1 array."""
+    """Convert a 2D dense array or sparse matrix to a contiguous uint8 0/1 array.
+
+    Duplicate entries in sparse inputs (including ``bool`` sparse matrices) cancel
+    modulo 2 rather than saturating via logical OR.
+    """
+    if sp.issparse(mat):
+        csr = as_binary_csr(mat)
+        return np.ascontiguousarray(csr.toarray(), dtype=np.uint8)
     if hasattr(mat, "toarray"):
         arr = np.asarray(mat.toarray())
     else:
@@ -94,6 +103,34 @@ def as_binary_dense(mat: Any) -> NDArray[np.uint8]:
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D matrix, got shape {arr.shape}")
     return _to_binary_array(arr)
+
+
+def as_binary_csr(mat: Any) -> sp.csr_matrix:
+    """Convert a 2D dense array or sparse matrix to canonical binary CSR (uint8, explicit 1s).
+
+    Duplicate entries in sparse inputs (including ``bool`` sparse matrices) cancel
+    modulo 2 rather than saturating via logical OR.
+    """
+    if sp.issparse(mat):
+        coo = mat.tocoo(copy=True)
+        if coo.ndim != 2:
+            raise ValueError(f"Expected 2D matrix, got shape {coo.shape}")
+        if coo.nnz == 0:
+            return sp.csr_matrix(coo.shape, dtype=np.uint8)
+        # Validate entries and widen to int64 before CSR conversion sums duplicates
+        # so bool (logical OR) or uint8 (overflow at 256) never corrupt GF(2) parity.
+        vals = _to_binary_array(np.asarray(coo.data)).astype(np.int64)
+        csr = sp.csr_matrix((vals, (coo.row, coo.col)), shape=coo.shape, dtype=np.int64)
+        csr.sum_duplicates()
+        csr.data = (np.asarray(csr.data, dtype=np.int64) & 1).astype(np.uint8)
+        csr.eliminate_zeros()
+        csr.sort_indices()
+        return csr
+    arr = as_binary_dense(mat)
+    csr = sp.csr_matrix(arr, dtype=np.uint8)
+    csr.eliminate_zeros()
+    csr.sort_indices()
+    return csr
 
 
 def _as_binary_1d(vec: Any) -> NDArray[np.uint8]:

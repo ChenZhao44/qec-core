@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-from . import gf2
+from . import code, gf2, io, symplectic
+from .code import CSSCode, Sector, StabilizerCode
 
-__version__ = "0.1.0"
-__all__ = ["gf2", "__version__"]
+__version__ = "0.2.0"
+__all__ = [
+    "CSSCode",
+    "Sector",
+    "StabilizerCode",
+    "code",
+    "gf2",
+    "io",
+    "symplectic",
+    "__version__",
+]

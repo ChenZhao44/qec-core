@@ -2,7 +2,7 @@
 
 Core GF(2) linear algebra and foundational primitives for quantum error correction.
 
-## Components (v0.1)
+## Components
 
 - **Rust crate `qec-gf2`** (zero external dependencies, `#![forbid(unsafe_code)]`, MSRV 1.87):
   - `bits`: word-level (`u64`) bit helpers (`bits::words_for`, XOR, scans)
@@ -10,8 +10,11 @@ Core GF(2) linear algebra and foundational primitives for quantum error correcti
   - `BitMat`: dense row-major bit-packed binary matrix (`rref`, `rank`, `kernel`, `reduce_in_place`, `zero_syndrome`, `solve_square`, `complement_basis`, `logical_basis`, `css_logicals`, `to_sparse`)
   - `SparseBinaryMatrix`: dual CSC/CSR sparse binary matrix (`to_bitmat`, `syndrome`, `mul_bitvec`, `rank`)
   - `ColumnEliminator`: column-at-a-time incremental Gaussian elimination (`Forward` LU and `Full` Gauss-Jordan)
-- **Python package `qec_core.gf2`**:
-  - Compiled Rust extension (`qec_core._core`) via PyO3/maturin (`abi3-py310`, `numpy>=1.24`) with a 64-bit little-endian word-packed NumPy fallback.
+- **Python package `qec_core`**:
+  - `qec_core.gf2`: compiled Rust extension (`qec_core._core`, `abi3-py310`, `numpy>=1.24`) with 64-bit little-endian NumPy fallback + `as_binary_csr`.
+  - `qec_core.symplectic`: binary symplectic inner product, Pauli string conversion, weights, and canonical stabilizer logical bases via symplectic Gram-Schmidt.
+  - `qec_core.code`: `CSSCode`, `Sector`, and `StabilizerCode` (including Bierbrauer isometry reduction).
+  - `qec_core.io`: `.npz` (CSR/dense), `.mtx` (MatrixMarket), `.cpm` (`CPM_CSS_V1`), `.alist`, `.txt`, `.npy` I/O and canonical SHA-256 fingerprints (`qecdist-css-v1`, `qec-core-stab-v1`).
 
 ## Development
 
