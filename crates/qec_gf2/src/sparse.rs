@@ -43,6 +43,45 @@ impl SparseBinaryMatrix {
             }
             col_ptr.push(row_idx.len());
         }
+        Self::finish_from_csc(rows, cols, col_ptr, row_idx)
+    }
+
+    /// Build from columns whose row indices are already strictly ascending and `< rows`.
+    pub(crate) fn from_sorted_columns(
+        rows: usize,
+        columns: Vec<Vec<usize>>,
+    ) -> Result<Self, Gf2Error> {
+        if rows > u32::MAX as usize || columns.len() > u32::MAX as usize {
+            return Err(Gf2Error::Shape(format!(
+                "a {rows} x {} matrix exceeds 32-bit indices",
+                columns.len()
+            )));
+        }
+        let cols = columns.len();
+        let total_nnz: usize = columns.iter().map(Vec::len).sum();
+        let mut col_ptr = Vec::with_capacity(cols + 1);
+        let mut row_idx = Vec::with_capacity(total_nnz);
+        col_ptr.push(0);
+        for entries in columns {
+            debug_assert!(
+                entries.windows(2).all(|w| w[0] < w[1]),
+                "from_sorted_columns expects strictly ascending entries"
+            );
+            for row in entries {
+                debug_assert!(row < rows, "row index {row} out of range for {rows} rows");
+                row_idx.push(row as u32);
+            }
+            col_ptr.push(row_idx.len());
+        }
+        Self::finish_from_csc(rows, cols, col_ptr, row_idx)
+    }
+
+    fn finish_from_csc(
+        rows: usize,
+        cols: usize,
+        col_ptr: Vec<usize>,
+        row_idx: Vec<u32>,
+    ) -> Result<Self, Gf2Error> {
         let mut row_count = vec![0usize; rows + 1];
         for &row in &row_idx {
             row_count[row as usize + 1] += 1;
@@ -93,7 +132,7 @@ impl SparseBinaryMatrix {
                 }
             }
         }
-        Self::from_columns(dense.len(), columns)
+        Self::from_sorted_columns(dense.len(), columns)
     }
 
     /// Compressed rows: row `r` holds `indices[indptr[r]..indptr[r + 1]]`.
@@ -221,14 +260,28 @@ impl SparseBinaryMatrix {
     }
 
     pub fn rank(&self) -> usize {
-        let mut eliminator = ColumnEliminator::new(self.rows, Reduction::Forward);
-        for c in 0..self.cols {
-            if eliminator.rank() == self.rows {
-                break;
-            }
-            eliminator.push_column(self.column(c));
+        if self.rows == 0 || self.cols == 0 {
+            return 0;
         }
-        eliminator.rank()
+        if self.rows <= self.cols {
+            let mut eliminator = ColumnEliminator::new(self.rows, Reduction::Forward);
+            for c in 0..self.cols {
+                if eliminator.rank() == self.rows {
+                    break;
+                }
+                eliminator.push_column(self.column(c));
+            }
+            eliminator.rank()
+        } else {
+            let mut eliminator = ColumnEliminator::new(self.cols, Reduction::Forward);
+            for r in 0..self.rows {
+                if eliminator.rank() == self.cols {
+                    break;
+                }
+                eliminator.push_column(self.row(r));
+            }
+            eliminator.rank()
+        }
     }
 }
 

@@ -250,3 +250,48 @@ fn push_column_out_of_range_panics() {
     let mut elim = ColumnEliminator::new(3, Reduction::Forward);
     elim.push_column(&[3]);
 }
+
+#[test]
+fn eliminator_exact_word_boundary_rows_and_target_flips() {
+    let mut rng = Rng::new(777);
+    for rows in [64usize, 128] {
+        let cols = rows + 20;
+        let h = random_column_weight(&mut rng, rows, cols, 4);
+        let order = rng.permutation(cols);
+        let truth: Vec<u8> = (0..cols).map(|_| u8::from(rng.chance(1, 5))).collect();
+        let y = multiply(&h, &truth);
+        let y_rows: Vec<u32> = y
+            .iter()
+            .enumerate()
+            .filter_map(|(r, &v)| (v == 1).then_some(r as u32))
+            .collect();
+        for reduction in [Reduction::Forward, Reduction::Full] {
+            let mut elim = ColumnEliminator::new(rows, reduction);
+            elim.set_target(&y_rows);
+            let mut pivots = Vec::new();
+            for &c in &order {
+                if let Pushed::Pivot(_) = elim.push_column(&column_rows(&h, c)) {
+                    pivots.push(c);
+                }
+            }
+            assert!(elim.target_in_span());
+            let mut coeff = BitVec::zeros(0);
+            elim.solve_target(&mut coeff);
+            let mut x = vec![0u8; cols];
+            for p in coeff.iter_ones() {
+                x[pivots[p]] = 1;
+            }
+            assert_eq!(multiply(&h, &x), y);
+
+            // Also verify incremental target row flipping after full rank / growth.
+            elim.set_target(&[]);
+            for &r in &y_rows {
+                elim.flip_target_row(r as usize);
+            }
+            assert!(elim.target_in_span());
+            let mut coeff2 = BitVec::zeros(0);
+            elim.solve_target(&mut coeff2);
+            assert_eq!(coeff2, coeff);
+        }
+    }
+}

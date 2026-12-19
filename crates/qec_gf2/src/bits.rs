@@ -60,6 +60,96 @@ pub fn count_ones(words: &[Word]) -> usize {
     words.iter().map(|w| w.count_ones() as usize).sum()
 }
 
+/// GF(2) inner product parity (`popcount(a & b) mod 2`), computed by folding
+/// wordwise `a & b` via XOR before a single `count_ones`.
+#[inline]
+pub(crate) fn dot_parity(a: &[Word], b: &[Word]) -> bool {
+    let acc = a.iter().zip(b).fold(0u64, |acc, (&x, &y)| acc ^ (x & y));
+    acc.count_ones() & 1 == 1
+}
+
+/// Pack 8 bytes (by LSB) into the lowest 8 bits of a `u64` without branches.
+#[inline]
+fn pack_8_lsb(bytes: [u8; 8]) -> u64 {
+    let x = u64::from_le_bytes(bytes) & 0x0101_0101_0101_0101;
+    x.wrapping_mul(0x0102_0408_1020_4080) >> 56
+}
+
+/// Pack 8 bytes (`b != 0`) into the lowest 8 bits of a `u64` without branches.
+#[inline]
+fn pack_8_nonzero(bytes: [u8; 8]) -> u64 {
+    let x = u64::from_le_bytes(bytes);
+    let lo = x & 0x7f7f_7f7f_7f7f_7f7f;
+    let nz = ((x | lo.wrapping_add(0x7f7f_7f7f_7f7f_7f7f)) & 0x8080_8080_8080_8080) >> 7;
+    nz.wrapping_mul(0x0102_0408_1020_4080) >> 56
+}
+
+/// Pack a byte slice into `dst` (length `>= words_for(src.len())`), using each
+/// byte's LSB (`b & 1`). Trailing padding bits in the final written word are zero.
+#[inline]
+pub(crate) fn pack_row_lsb(src: &[u8], dst: &mut [Word]) {
+    let mut chunks = src.chunks_exact(WORD_BITS);
+    let mut word_idx = 0;
+    for chunk in &mut chunks {
+        let mut w = 0u64;
+        for (k, sub) in chunk.chunks_exact(8).enumerate() {
+            let arr: [u8; 8] = sub.try_into().unwrap();
+            w |= pack_8_lsb(arr) << (k * 8);
+        }
+        dst[word_idx] = w;
+        word_idx += 1;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut w = 0u64;
+        let mut sub_chunks = rem.chunks_exact(8);
+        let mut bit = 0;
+        for sub in &mut sub_chunks {
+            let arr: [u8; 8] = sub.try_into().unwrap();
+            w |= pack_8_lsb(arr) << bit;
+            bit += 8;
+        }
+        for &b in sub_chunks.remainder() {
+            w |= u64::from(b & 1) << bit;
+            bit += 1;
+        }
+        dst[word_idx] = w;
+    }
+}
+
+/// Pack a byte slice into `dst` (length `>= words_for(src.len())`), treating any
+/// nonzero byte as `1`. Trailing padding bits in the final written word are zero.
+#[inline]
+pub(crate) fn pack_row_nonzero(src: &[u8], dst: &mut [Word]) {
+    let mut chunks = src.chunks_exact(WORD_BITS);
+    let mut word_idx = 0;
+    for chunk in &mut chunks {
+        let mut w = 0u64;
+        for (k, sub) in chunk.chunks_exact(8).enumerate() {
+            let arr: [u8; 8] = sub.try_into().unwrap();
+            w |= pack_8_nonzero(arr) << (k * 8);
+        }
+        dst[word_idx] = w;
+        word_idx += 1;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut w = 0u64;
+        let mut sub_chunks = rem.chunks_exact(8);
+        let mut bit = 0;
+        for sub in &mut sub_chunks {
+            let arr: [u8; 8] = sub.try_into().unwrap();
+            w |= pack_8_nonzero(arr) << bit;
+            bit += 8;
+        }
+        for &b in sub_chunks.remainder() {
+            w |= u64::from(b != 0) << bit;
+            bit += 1;
+        }
+        dst[word_idx] = w;
+    }
+}
+
 /// Mask of the bits at or above `bit % 64` within its word.
 #[inline]
 fn from_bit(bit: usize) -> Word {

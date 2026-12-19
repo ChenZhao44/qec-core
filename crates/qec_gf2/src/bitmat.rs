@@ -240,14 +240,9 @@ impl BitMat {
         if ncols == 0 {
             return Ok(m);
         }
-        for r in 0..nrows {
-            let row = &buf[r * ncols..(r + 1) * ncols];
-            let base = r * m.words;
-            for (c, &b) in row.iter().enumerate() {
-                if b & 1 != 0 {
-                    m.data[base + (c >> 6)] |= 1u64 << (c & 63);
-                }
-            }
+        let words = m.words;
+        for (row, dst) in buf.chunks_exact(ncols).zip(m.data.chunks_exact_mut(words)) {
+            bits::pack_row_lsb(row, dst);
         }
         Ok(m)
     }
@@ -371,7 +366,7 @@ impl BitMat {
                 columns[c].push(r);
             }
         }
-        SparseBinaryMatrix::from_columns(self.nrows, columns)
+        SparseBinaryMatrix::from_sorted_columns(self.nrows, columns)
     }
 
     /// Packed words of row `r`.
@@ -555,9 +550,7 @@ impl BitMat {
         for i in 0..self.nrows {
             let a = self.row(i);
             for j in 0..other.nrows {
-                let b = other.row(j);
-                let parity: u32 = a.iter().zip(b).map(|(x, y)| (x & y).count_ones()).sum();
-                if parity & 1 == 1 {
+                if bits::dot_parity(a, other.row(j)) {
                     out.set(i, j);
                 }
             }
@@ -628,18 +621,13 @@ impl BitMat {
                 self.ncols, vecs.ncols
             )));
         }
+        if self.nrows == 0 || self.ncols == 0 {
+            return Ok(vec![true; vecs.nrows]);
+        }
         Ok((0..vecs.nrows)
             .map(|i| {
                 let x = vecs.row(i);
-                (0..self.nrows).all(|j| {
-                    let parity: u32 = self
-                        .row(j)
-                        .iter()
-                        .zip(x)
-                        .map(|(a, b)| (a & b).count_ones())
-                        .sum();
-                    parity & 1 == 0
-                })
+                (0..self.nrows).all(|j| !bits::dot_parity(self.row(j), x))
             })
             .collect())
     }
@@ -686,8 +674,41 @@ impl BitMat {
         (m, piv)
     }
 
+    /// In-place forward row echelon elimination, returning the rank.
+    fn rank_in_place(&mut self) -> usize {
+        let mut r = 0usize;
+        for c in 0..self.ncols {
+            if r == self.nrows {
+                break;
+            }
+            let wi = c >> 6;
+            let bit = 1u64 << (c & 63);
+            let mut p = None;
+            for i in r..self.nrows {
+                if self.data[i * self.words + wi] & bit != 0 {
+                    p = Some(i);
+                    break;
+                }
+            }
+            let Some(p) = p else {
+                continue;
+            };
+            self.swap_rows(r, p);
+            for i in (r + 1)..self.nrows {
+                if self.data[i * self.words + wi] & bit != 0 {
+                    self.xor_rows(r, i, wi);
+                }
+            }
+            r += 1;
+        }
+        r
+    }
+
     pub fn rank(&self) -> usize {
-        self.clone().rref_in_place().len()
+        if self.nrows == 0 || self.ncols == 0 {
+            return 0;
+        }
+        self.clone().rank_in_place()
     }
 
     /// Basis of the right kernel `{v : self @ v = 0 (mod 2)}`, one basis vector per row.
@@ -730,30 +751,41 @@ impl BitMat {
         if n == 0 {
             return Ok(BitMat::zeros(0, m));
         }
-        let mut aug = BitMat::zeros(n, n + m);
-        for r in 0..n {
-            for c in bits::iter_ones(self.row(r)) {
-                aug.set(r, c);
+        let mut a = self.clone();
+        let mut b = rhs.clone();
+        // Forward elimination into upper triangular form with 1s on the diagonal.
+        for c in 0..n {
+            let wi = c >> 6;
+            let bit = 1u64 << (c & 63);
+            let Some(p) = (c..n).find(|&i| a.data[i * a.words + wi] & bit != 0) else {
+                return Err(Gf2Error::Singular(
+                    "matrix is singular over GF(2)".to_string(),
+                ));
+            };
+            if p != c {
+                a.swap_rows(c, p);
+                b.swap_rows(c, p);
             }
-            for c in bits::iter_ones(rhs.row(r)) {
-                aug.set(r, n + c);
-            }
-        }
-        let pivots = aug.rref_in_place();
-        if pivots.len() < n || pivots[n - 1] != n - 1 {
-            return Err(Gf2Error::Singular(
-                "matrix is singular over GF(2)".to_string(),
-            ));
-        }
-        let mut sol = BitMat::zeros(n, m);
-        for r in 0..n {
-            for c in bits::iter_ones(aug.row(r)) {
-                if c >= n {
-                    sol.set(r, c - n);
+            for i in (c + 1)..n {
+                if a.data[i * a.words + wi] & bit != 0 {
+                    a.xor_rows(c, i, wi);
+                    b.xor_rows(c, i, 0);
                 }
             }
         }
-        Ok(sol)
+        // Backward substitution directly onto `b` (no need to update `a`).
+        if m > 0 {
+            for c in (0..n).rev() {
+                let wi = c >> 6;
+                let bit = 1u64 << (c & 63);
+                for i in 0..c {
+                    if a.data[i * a.words + wi] & bit != 0 {
+                        b.xor_rows(c, i, 0);
+                    }
+                }
+            }
+        }
+        Ok(b)
     }
 
     /// Return rows of `self` that extend `rowspace(subspace)` to `rowspace(self) + rowspace(subspace)`.
@@ -1029,11 +1061,8 @@ pub fn reduce_in_place(v: &mut [Word], rref: &BitMat, pivots: &[usize]) -> bool 
 /// Pack a dense byte slice (LSB per byte) into `bits::words_for(ncols)` `u64` words.
 pub fn pack(buf: &[u8], ncols: usize) -> Vec<Word> {
     let mut out = vec![0u64; bits::words_for(ncols)];
-    for (c, &b) in buf.iter().take(ncols).enumerate() {
-        if b & 1 != 0 {
-            out[c / WORD_BITS] |= 1u64 << (c % WORD_BITS);
-        }
-    }
+    let len = buf.len().min(ncols);
+    bits::pack_row_lsb(&buf[..len], &mut out);
     out
 }
 

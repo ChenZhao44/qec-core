@@ -18,11 +18,7 @@ impl BitVec {
     /// One bit per byte; any nonzero byte is a one.
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let mut v = Self::zeros(bytes.len());
-        for (i, &b) in bytes.iter().enumerate() {
-            if b != 0 {
-                bits::set(&mut v.words, i);
-            }
-        }
+        bits::pack_row_nonzero(bytes, &mut v.words);
         v
     }
 

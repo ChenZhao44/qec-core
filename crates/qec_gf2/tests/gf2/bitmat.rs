@@ -473,3 +473,93 @@ fn css_logicals_one_sided_and_orthogonality_word_parity() {
     b.set(1, 129);
     assert!(!a.is_orthogonal(&b).unwrap());
 }
+
+#[test]
+fn swar_pack_handles_all_byte_values_and_lengths() {
+    // Exhaustively check all 256 byte values across every lane 0..8 and word boundaries.
+    for len in [
+        0usize, 1, 7, 8, 9, 15, 16, 63, 64, 65, 71, 72, 127, 128, 129,
+    ] {
+        let mut buf = vec![0u8; len];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i * 37 + len * 13) & 0xff) as u8;
+        }
+        let m = BitMat::from_dense(1, len, &buf);
+        for (c, &b) in buf.iter().enumerate() {
+            assert_eq!(m.get(0, c), (b & 1) == 1, "len={len}, c={c}, b={b}");
+        }
+        // Trailing padding bits past len must be zero.
+        let packed = pack(&buf, len);
+        assert_eq!(packed.as_slice(), m.row(0));
+        if len > 0 && len % 64 != 0 {
+            let mask = !((1u64 << (len % 64)) - 1);
+            assert_eq!(packed[packed.len() - 1] & mask, 0);
+        }
+    }
+    // Single-lane sweep of all 256 byte values in every position 0..8.
+    for lane in 0..8 {
+        for val in 0u8..=255u8 {
+            let mut buf = [0u8; 8];
+            buf[lane] = val;
+            let words = pack(&buf, 8);
+            let expected = u64::from(val & 1) << lane;
+            assert_eq!(words, vec![expected], "lane={lane}, val={val}");
+        }
+    }
+}
+
+#[test]
+fn forward_rank_and_lockstep_solve_square_edge_cases() {
+    let mut rng = Rng::new(2026);
+    for (nrows, ncols) in [
+        (0, 0),
+        (0, 70),
+        (70, 0),
+        (1, 1),
+        (12, 70),
+        (70, 12),
+        (64, 64),
+        (65, 130),
+        (130, 65),
+    ] {
+        let mut buf = vec![0u8; nrows * ncols];
+        for b in &mut buf {
+            *b = (rng.next_u64() & 1) as u8;
+        }
+        let m = BitMat::from_dense(nrows, ncols, &buf);
+        let (_, piv) = m.rref();
+        assert_eq!(m.rank(), piv.len(), "shape=({nrows}, {ncols})");
+    }
+
+    // solve_square with m=0 must still reject singular matrices and accept invertible ones.
+    let eye65 = BitMat::identity(65);
+    assert_eq!(
+        eye65.solve_square(&BitMat::zeros(65, 0)).unwrap(),
+        BitMat::zeros(65, 0)
+    );
+    let mut sing65 = eye65.clone();
+    sing65.unset(64, 64);
+    assert!(matches!(
+        sing65.solve_square(&BitMat::zeros(65, 0)),
+        Err(Gf2Error::Singular(_))
+    ));
+
+    // Multi-word invertible solves with m crossing 64-bit boundaries.
+    for (n, rhs_cols) in [(1, 1), (63, 65), (64, 64), (65, 130), (129, 64)] {
+        let mut a = BitMat::identity(n);
+        for _ in 0..(n * 3) {
+            let src = (rng.next_u64() as usize) % n;
+            let dst = (rng.next_u64() as usize) % n;
+            if src != dst {
+                a.xor_rows(src, dst, 0);
+            }
+        }
+        let mut rhs_buf = vec![0u8; n * rhs_cols];
+        for b in &mut rhs_buf {
+            *b = (rng.next_u64() & 1) as u8;
+        }
+        let rhs = BitMat::from_dense(n, rhs_cols, &rhs_buf);
+        let sol = a.solve_square(&rhs).unwrap();
+        assert_eq!(a.matmul(&sol).unwrap(), rhs);
+    }
+}

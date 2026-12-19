@@ -88,3 +88,34 @@ fn word_helpers_find_next_one_in_range() {
     assert_eq!(bits::words_for(64), 1);
     assert_eq!(bits::words_for(65), 2);
 }
+
+#[test]
+fn from_bytes_handles_all_byte_values_without_lane_carry() {
+    // Verify every byte 0..=255 in every lane 0..8 never carries into neighbor lanes.
+    for lane in 0..8 {
+        for val in 0u8..=255u8 {
+            let mut bytes = [0u8; 8];
+            bytes[lane] = val;
+            let v = BitVec::from_bytes(&bytes);
+            for i in 0..8 {
+                let expected = i == lane && val != 0;
+                assert_eq!(v.get(i), expected, "lane={lane}, val={val}, i={i}");
+            }
+        }
+    }
+    // Mix high-bit and low-bit nonzero values across word boundaries.
+    for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 128, 131] {
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| match i % 5 {
+                0 => 0,
+                1 => 1,
+                2 => 0x7f,
+                3 => 0x80,
+                _ => 0xff,
+            })
+            .collect();
+        let v = BitVec::from_bytes(&bytes);
+        let expected: Vec<u8> = bytes.iter().map(|&b| u8::from(b != 0)).collect();
+        assert_eq!(v.to_bytes(), expected, "len={len}");
+    }
+}
