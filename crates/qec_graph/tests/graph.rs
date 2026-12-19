@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use qec_graph::{
     check_degrees, connected_components, count_four_cycles, degree_distribution, girth,
-    induced_subgraph, variable_degrees, CyclicParityCheck, GraphError, SparseParityCheck,
-    TannerGraph,
+    girth_bounded, induced_subgraph, variable_degrees, CyclicParityCheck, GraphError,
+    SparseParityCheck, TannerGraph,
 };
 
 struct Rng(u64);
@@ -24,14 +24,14 @@ impl Rng {
 }
 
 /// Brute-force 4-cycle count over all check/variable pairs.
-fn naive_four_cycles(g: &SparseParityCheck) -> u64 {
+fn naive_four_cycles(g: &SparseParityCheck) -> u128 {
     let m = g.num_checks();
-    let mut total = 0u64;
+    let mut total = 0u128;
     for c1 in 0..m {
         let n1 = g.check_neighbors(c1);
         for c2 in (c1 + 1)..m {
             let n2 = g.check_neighbors(c2);
-            let shared = n1.iter().filter(|v| n2.binary_search(v).is_ok()).count() as u64;
+            let shared = n1.iter().filter(|v| n2.binary_search(v).is_ok()).count() as u128;
             total += shared * (shared.saturating_sub(1)) / 2;
         }
     }
@@ -236,4 +236,48 @@ fn error_validation() {
         induced_subgraph(&g, &[0], &[0, 3]),
         Err(GraphError::Index(_))
     ));
+    // Overflow checks (usize::MAX + 1 must return Shape, not wrap or panic).
+    assert!(matches!(
+        SparseParityCheck::from_csr_binary(usize::MAX, 1, &[0], &[], None),
+        Err(GraphError::Shape(_))
+    ));
+    assert!(matches!(
+        SparseParityCheck::from_csc_binary(1, usize::MAX, &[0], &[], None),
+        Err(GraphError::Shape(_))
+    ));
+    // Huge allocation fails gracefully with GraphError::Memory instead of aborting.
+    let huge = 1usize << 44;
+    assert!(matches!(
+        SparseParityCheck::from_check_to_vars(huge, Vec::new()),
+        Err(GraphError::Memory(_))
+    ));
+    assert!(matches!(
+        SparseParityCheck::from_csc_binary(huge, 0, &[0], &[], None),
+        Err(GraphError::Memory(_))
+    ));
+    assert!(matches!(
+        CyclicParityCheck::new(vec![vec![vec![0]]], huge),
+        Err(GraphError::Memory(_))
+    ));
+}
+
+#[test]
+fn skewed_four_cycles_uses_linear_side_and_bounded_girth_works() {
+    let n = 20_000usize;
+    let wide =
+        SparseParityCheck::from_check_to_vars(n, vec![(0..n).collect(), (0..n).collect()]).unwrap();
+    let tall = SparseParityCheck::from_check_to_vars(2, vec![vec![0, 1]; n]).unwrap();
+    let expected = (n as u128) * ((n - 1) as u128) / 2;
+    assert_eq!(count_four_cycles(&wide), expected);
+    assert_eq!(count_four_cycles(&tall), expected);
+
+    // 8-cycle: girth_bounded returns None for limit < 8, Some(8) for limit >= 8.
+    let c8 = CyclicParityCheck::new(vec![vec![vec![0, 1]]], 4).unwrap();
+    assert_eq!(girth(&c8), Some(8));
+    assert_eq!(girth_bounded(&c8, Some(3)), None);
+    assert_eq!(girth_bounded(&c8, Some(4)), None);
+    assert_eq!(girth_bounded(&c8, Some(6)), None);
+    assert_eq!(girth_bounded(&c8, Some(7)), None);
+    assert_eq!(girth_bounded(&c8, Some(8)), Some(8));
+    assert_eq!(girth_bounded(&c8, Some(10)), Some(8));
 }

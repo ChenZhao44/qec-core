@@ -1,21 +1,29 @@
 //! `qec_core._core`: PyO3 bindings to `qec-gf2` and `qec-graph`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
-use pyo3::exceptions::{PyIndexError, PyValueError};
+use numpy::ndarray::{Array1, Array2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyDict, PyString, PyType};
 use qec_gf2::{reduce_in_place, BitMat, Gf2Error};
 use qec_graph::{
-    check_degrees, connected_components, count_four_cycles, degree_distribution, girth,
-    induced_subgraph, variable_degrees, CyclicParityCheck, GraphError, SparseParityCheck,
-    TannerGraph,
+    check_degrees, connected_components, count_four_cycles, degree_distribution,
+    girth_bounded_cancellable, induced_subgraph, variable_degrees, CyclicParityCheck, GraphError,
+    SparseParityCheck, TannerGraph,
 };
 
+type PyArray1I64<'py> = Bound<'py, PyArray1<i64>>;
 type PyArray2U8<'py> = Bound<'py, PyArray2<u8>>;
 type ComponentList = Vec<(Vec<usize>, Vec<usize>)>;
 type DegreeDistribution = (BTreeMap<usize, usize>, BTreeMap<usize, usize>);
+type SparseReduce<'py> = (
+    Bound<'py, PyType>,
+    (usize, usize, PyArray1I64<'py>, PyArray1I64<'py>),
+);
+type CyclicReduce<'py> = (Bound<'py, PyType>, (Vec<Vec<Vec<i64>>>, usize));
 
 fn gf2_err_to_py(err: Gf2Error) -> PyErr {
     PyValueError::new_err(err.to_string())
@@ -24,9 +32,220 @@ fn gf2_err_to_py(err: Gf2Error) -> PyErr {
 fn graph_err_to_py(err: GraphError) -> PyErr {
     match err {
         GraphError::Index(msg) => PyIndexError::new_err(msg),
+        GraphError::Memory(msg) => PyMemoryError::new_err(msg),
         GraphError::Shape(msg) | GraphError::Value(msg) => PyValueError::new_err(msg),
         other => PyValueError::new_err(other.to_string()),
     }
+}
+
+fn slice_to_i64_array<'py>(py: Python<'py>, slice: &[usize]) -> PyArray1I64<'py> {
+    Array1::from_iter(slice.iter().map(|&x| x as i64)).into_pyarray(py)
+}
+
+fn range_err(as_index: bool, msg: String) -> PyErr {
+    if as_index {
+        PyIndexError::new_err(msg)
+    } else {
+        PyValueError::new_err(msg)
+    }
+}
+
+fn extract_nonneg_usize(obj: &Bound<'_, PyAny>, name: &str, as_index: bool) -> PyResult<usize> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be an integer, not bool"
+        )));
+    }
+    match obj.extract::<i128>() {
+        Ok(v) if v < 0 => Err(range_err(
+            as_index,
+            format!("{name} must be nonnegative, got {v}"),
+        )),
+        Ok(v) => {
+            usize::try_from(v).map_err(|_| range_err(as_index, format!("{name} out of range: {v}")))
+        }
+        Err(err) => {
+            if err.is_instance_of::<PyOverflowError>(obj.py()) {
+                Err(range_err(as_index, format!("{name} out of range")))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn extract_i64_strict(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be an integer, not bool"
+        )));
+    }
+    obj.extract::<i64>()
+}
+
+fn try_alloc_usize_vec(len: usize) -> PyResult<Vec<usize>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| PyMemoryError::new_err(format!("failed to allocate {len} indices")))?;
+    Ok(out)
+}
+
+fn extract_usize_vec(obj: &Bound<'_, PyAny>, name: &str, as_index: bool) -> PyResult<Vec<usize>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a sequence of integers, not {}",
+            obj.get_type().name()?
+        )));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        let view = arr.as_array();
+        let mut out = try_alloc_usize_vec(view.len())?;
+        for &v in view.iter() {
+            if v < 0 {
+                return Err(range_err(
+                    as_index,
+                    format!("{name} must be nonnegative, got {v}"),
+                ));
+            }
+            out.push(
+                usize::try_from(v)
+                    .map_err(|_| range_err(as_index, format!("{name} out of range: {v}")))?,
+            );
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>() {
+        let view = arr.as_array();
+        let mut out = try_alloc_usize_vec(view.len())?;
+        for &v in view.iter() {
+            if v < 0 {
+                return Err(range_err(
+                    as_index,
+                    format!("{name} must be nonnegative, got {v}"),
+                ));
+            }
+            out.push(v as usize);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, u64>>() {
+        let view = arr.as_array();
+        let mut out = try_alloc_usize_vec(view.len())?;
+        for &v in view.iter() {
+            out.push(
+                usize::try_from(v)
+                    .map_err(|_| range_err(as_index, format!("{name} out of range: {v}")))?,
+            );
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, u32>>() {
+        let view = arr.as_array();
+        let mut out = try_alloc_usize_vec(view.len())?;
+        for &v in view.iter() {
+            out.push(v as usize);
+        }
+        return Ok(out);
+    }
+
+    let iter = obj.try_iter()?;
+    let mut out = Vec::new();
+    for item in iter {
+        let item = item?;
+        out.push(extract_nonneg_usize(&item, name, as_index)?);
+    }
+    Ok(out)
+}
+
+fn extract_check_to_vars(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(
+            "check_to_vars must be a sequence of integer sequences",
+        ));
+    }
+    let mut rows = Vec::new();
+    for row in obj.try_iter()? {
+        let row = row?;
+        rows.push(extract_usize_vec(&row, "variable index", true)?);
+    }
+    Ok(rows)
+}
+
+fn extract_data_bits(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(
+            "data_bits must be a 1D binary integer/bool sequence",
+        ));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, u8>>() {
+        let view = arr.as_array();
+        let mut out = Vec::new();
+        out.try_reserve_exact(view.len())
+            .map_err(|_| PyMemoryError::new_err("failed to allocate data_bits"))?;
+        out.extend(view.iter().map(|&b| b & 1));
+        return Ok(out);
+    }
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let item = item?;
+        if item.is_instance_of::<PyBool>() {
+            out.push(u8::from(item.extract::<bool>()?));
+        } else {
+            let v: i128 = item.extract()?;
+            out.push((v & 1) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn extract_blocks(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Vec<i64>>>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(
+            "blocks must be a 3D sequence of integer shifts",
+        ));
+    }
+    let mut blocks = Vec::new();
+    for row_obj in obj.try_iter()? {
+        let row_obj = row_obj?;
+        if row_obj.is_instance_of::<PyString>() || row_obj.is_instance_of::<PyBytes>() {
+            return Err(PyTypeError::new_err(
+                "blocks must be a 3D sequence of integer shifts",
+            ));
+        }
+        let mut row = Vec::new();
+        for cell_obj in row_obj.try_iter()? {
+            let cell_obj = cell_obj?;
+            if cell_obj.is_instance_of::<PyString>() || cell_obj.is_instance_of::<PyBytes>() {
+                return Err(PyTypeError::new_err(
+                    "block shift list must be a sequence of integers",
+                ));
+            }
+            let mut shifts = Vec::new();
+            for shift_obj in cell_obj.try_iter()? {
+                let shift_obj = shift_obj?;
+                shifts.push(extract_i64_strict(&shift_obj, "circulant shift")?);
+            }
+            row.push(shifts);
+        }
+        blocks.push(row);
+    }
+    Ok(blocks)
+}
+
+fn instantiate_sparse_cls(
+    py: Python<'_>,
+    cls: &Bound<'_, PyType>,
+    inner: SparseParityCheck,
+) -> PyResult<Py<PyAny>> {
+    let raw = Py::new(
+        py,
+        PySparseParityCheck {
+            inner: Arc::new(inner),
+        },
+    )?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("_inner", raw)?;
+    Ok(cls.call_method("__new__", (cls,), Some(&kwargs))?.unbind())
 }
 
 fn bitmat_from_py(a: &PyReadonlyArray2<'_, u8>) -> BitMat {
@@ -192,23 +411,54 @@ fn gf2_css_logicals<'py>(
 
 // ------------------------------------------------------------------ qec-graph
 
-#[pyclass(name = "SparseParityCheck", subclass)]
-#[derive(Clone)]
+#[pyclass(name = "SparseParityCheck", subclass, eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PySparseParityCheck {
-    inner: SparseParityCheck,
+    inner: Arc<SparseParityCheck>,
 }
 
 #[pymethods]
 impl PySparseParityCheck {
     #[new]
-    #[pyo3(signature = (num_checks, num_variables, indptr, indices, data_bits=None))]
+    #[pyo3(signature = (num_checks=None, num_variables=None, indptr=None, indices=None, data_bits=None, *, _inner=None))]
     fn new(
-        num_checks: usize,
-        num_variables: usize,
-        indptr: Vec<usize>,
-        indices: Vec<usize>,
-        data_bits: Option<Vec<u8>>,
+        num_checks: Option<&Bound<'_, PyAny>>,
+        num_variables: Option<&Bound<'_, PyAny>>,
+        indptr: Option<&Bound<'_, PyAny>>,
+        indices: Option<&Bound<'_, PyAny>>,
+        data_bits: Option<&Bound<'_, PyAny>>,
+        _inner: Option<PyRef<'_, PySparseParityCheck>>,
     ) -> PyResult<Self> {
+        if let Some(raw) = _inner {
+            return Ok(Self {
+                inner: Arc::clone(&raw.inner),
+            });
+        }
+        let num_checks = extract_nonneg_usize(
+            num_checks.ok_or_else(|| PyTypeError::new_err("missing argument 'num_checks'"))?,
+            "num_checks",
+            false,
+        )?;
+        let num_variables = extract_nonneg_usize(
+            num_variables
+                .ok_or_else(|| PyTypeError::new_err("missing argument 'num_variables'"))?,
+            "num_variables",
+            false,
+        )?;
+        let indptr = extract_usize_vec(
+            indptr.ok_or_else(|| PyTypeError::new_err("missing argument 'indptr'"))?,
+            "indptr",
+            false,
+        )?;
+        let indices = extract_usize_vec(
+            indices.ok_or_else(|| PyTypeError::new_err("missing argument 'indices'"))?,
+            "indices",
+            true,
+        )?;
+        let data_bits = match data_bits {
+            Some(obj) => Some(extract_data_bits(obj)?),
+            None => None,
+        };
         let inner = SparseParityCheck::from_csr_binary(
             num_checks,
             num_variables,
@@ -217,34 +467,57 @@ impl PySparseParityCheck {
             data_bits.as_deref(),
         )
         .map_err(graph_err_to_py)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
-    #[staticmethod]
+    #[classmethod]
     #[pyo3(signature = (num_checks, num_variables, indptr, indices, data_bits=None))]
     fn from_csc(
-        num_checks: usize,
-        num_variables: usize,
-        indptr: Vec<usize>,
-        indices: Vec<usize>,
-        data_bits: Option<Vec<u8>>,
-    ) -> PyResult<Self> {
-        let inner = SparseParityCheck::from_csc_binary(
-            num_checks,
-            num_variables,
-            &indptr,
-            &indices,
-            data_bits.as_deref(),
-        )
-        .map_err(graph_err_to_py)?;
-        Ok(Self { inner })
+        cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        num_checks: &Bound<'_, PyAny>,
+        num_variables: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        data_bits: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let num_checks = extract_nonneg_usize(num_checks, "num_checks", false)?;
+        let num_variables = extract_nonneg_usize(num_variables, "num_variables", false)?;
+        let indptr = extract_usize_vec(indptr, "indptr", false)?;
+        let indices = extract_usize_vec(indices, "indices", true)?;
+        let data_bits = match data_bits {
+            Some(obj) => Some(extract_data_bits(obj)?),
+            None => None,
+        };
+        let inner = py
+            .detach(|| {
+                SparseParityCheck::from_csc_binary(
+                    num_checks,
+                    num_variables,
+                    &indptr,
+                    &indices,
+                    data_bits.as_deref(),
+                )
+            })
+            .map_err(graph_err_to_py)?;
+        instantiate_sparse_cls(py, cls, inner)
     }
 
-    #[staticmethod]
-    fn from_check_to_vars(num_variables: usize, check_to_vars: Vec<Vec<usize>>) -> PyResult<Self> {
-        let inner = SparseParityCheck::from_check_to_vars(num_variables, check_to_vars)
+    #[classmethod]
+    fn from_check_to_vars(
+        cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        num_variables: &Bound<'_, PyAny>,
+        check_to_vars: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let num_variables = extract_nonneg_usize(num_variables, "num_variables", false)?;
+        let check_to_vars = extract_check_to_vars(check_to_vars)?;
+        let inner = py
+            .detach(|| SparseParityCheck::from_check_to_vars(num_variables, check_to_vars))
             .map_err(graph_err_to_py)?;
-        Ok(Self { inner })
+        instantiate_sparse_cls(py, cls, inner)
     }
 
     #[getter]
@@ -278,26 +551,41 @@ impl PySparseParityCheck {
     }
 
     #[getter]
-    fn check_offsets(&self) -> Vec<usize> {
-        self.inner.check_offsets().to_vec()
+    fn check_offsets<'py>(&self, py: Python<'py>) -> PyArray1I64<'py> {
+        slice_to_i64_array(py, self.inner.check_offsets())
     }
 
     #[getter]
-    fn check_vars(&self) -> Vec<usize> {
-        self.inner.check_vars().to_vec()
+    fn check_vars<'py>(&self, py: Python<'py>) -> PyArray1I64<'py> {
+        slice_to_i64_array(py, self.inner.check_vars())
     }
 
     #[getter]
-    fn variable_offsets(&self) -> Vec<usize> {
-        self.inner.variable_offsets().to_vec()
+    fn variable_offsets<'py>(&self, py: Python<'py>) -> PyArray1I64<'py> {
+        slice_to_i64_array(py, self.inner.variable_offsets())
     }
 
     #[getter]
-    fn variable_checks(&self) -> Vec<usize> {
-        self.inner.variable_checks().to_vec()
+    fn variable_checks<'py>(&self, py: Python<'py>) -> PyArray1I64<'py> {
+        slice_to_i64_array(py, self.inner.variable_checks())
     }
 
-    fn check_neighbors(&self, check: usize) -> PyResult<Vec<usize>> {
+    #[getter]
+    fn edge_list(&self, py: Python<'_>) -> Vec<(usize, usize)> {
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| {
+            let mut edges = Vec::with_capacity(inner.num_edges());
+            for c in 0..inner.num_checks() {
+                for &v in inner.check_neighbors(c) {
+                    edges.push((c, v));
+                }
+            }
+            edges
+        })
+    }
+
+    fn check_neighbors(&self, check: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let check = extract_nonneg_usize(check, "check index", true)?;
         if check >= self.inner.num_checks() {
             return Err(PyIndexError::new_err(format!(
                 "check index {check} out of range for {} checks",
@@ -307,7 +595,8 @@ impl PySparseParityCheck {
         Ok(self.inner.check_neighbors(check).to_vec())
     }
 
-    fn variable_neighbors(&self, variable: usize) -> PyResult<Vec<usize>> {
+    fn variable_neighbors(&self, variable: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let variable = extract_nonneg_usize(variable, "variable index", true)?;
         if variable >= self.inner.num_variables() {
             return Err(PyIndexError::new_err(format!(
                 "variable index {variable} out of range for {} variables",
@@ -318,39 +607,72 @@ impl PySparseParityCheck {
     }
 
     fn check_degrees(&self) -> Vec<usize> {
-        check_degrees(&self.inner)
+        check_degrees(self.inner.as_ref())
     }
 
     fn variable_degrees(&self) -> Vec<usize> {
-        variable_degrees(&self.inner)
+        variable_degrees(self.inner.as_ref())
     }
 
     fn degree_distribution(&self) -> DegreeDistribution {
-        degree_distribution(&self.inner)
+        degree_distribution(self.inner.as_ref())
     }
 
     fn connected_components(&self, py: Python<'_>) -> ComponentList {
-        py.detach(|| connected_components(&self.inner))
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| connected_components(inner.as_ref()))
     }
 
     fn induced_subgraph(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        checks: &Bound<'_, PyAny>,
+        variables: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let checks = extract_usize_vec(checks, "check index", true)?;
+        let variables = extract_usize_vec(variables, "variable index", true)?;
+        let inner = Arc::clone(&slf.borrow().inner);
+        let sub = py
+            .detach(|| induced_subgraph(inner.as_ref(), &checks, &variables))
+            .map_err(graph_err_to_py)?;
+        instantiate_sparse_cls(py, &slf.get_type(), sub)
+    }
+
+    fn count_four_cycles(&self, py: Python<'_>) -> u128 {
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| count_four_cycles(inner.as_ref()))
+    }
+
+    #[pyo3(signature = (max_girth=None))]
+    fn girth(
         &self,
         py: Python<'_>,
-        checks: Vec<usize>,
-        variables: Vec<usize>,
-    ) -> PyResult<Self> {
-        let inner = py
-            .detach(|| induced_subgraph(&self.inner, &checks, &variables))
-            .map_err(graph_err_to_py)?;
-        Ok(Self { inner })
+        max_girth: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<usize>> {
+        let limit = match max_girth {
+            Some(obj) => Some(extract_nonneg_usize(obj, "max_girth", false)?),
+            None => None,
+        };
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| {
+            girth_bounded_cancellable(inner.as_ref(), limit, || {
+                Python::attach(|py| py.check_signals())
+            })
+        })
     }
 
-    fn count_four_cycles(&self, py: Python<'_>) -> u64 {
-        py.detach(|| count_four_cycles(&self.inner))
-    }
-
-    fn girth(&self, py: Python<'_>) -> Option<usize> {
-        py.detach(|| girth(&self.inner))
+    fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<SparseReduce<'py>> {
+        let borrowed = slf.borrow();
+        let inner = borrowed.inner.as_ref();
+        Ok((
+            slf.get_type(),
+            (
+                inner.num_checks(),
+                inner.num_variables(),
+                slice_to_i64_array(py, inner.check_offsets()),
+                slice_to_i64_array(py, inner.check_vars()),
+            ),
+        ))
     }
 
     fn __repr__(&self) -> String {
@@ -363,18 +685,22 @@ impl PySparseParityCheck {
     }
 }
 
-#[pyclass(name = "CyclicParityCheck", subclass)]
-#[derive(Clone)]
+#[pyclass(name = "CyclicParityCheck", subclass, eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PyCyclicParityCheck {
-    inner: CyclicParityCheck,
+    inner: Arc<CyclicParityCheck>,
 }
 
 #[pymethods]
 impl PyCyclicParityCheck {
     #[new]
-    fn new(blocks: Vec<Vec<Vec<i64>>>, lift: usize) -> PyResult<Self> {
+    fn new(blocks: &Bound<'_, PyAny>, lift: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let blocks = extract_blocks(blocks)?;
+        let lift = extract_nonneg_usize(lift, "lift", false)?;
         let inner = CyclicParityCheck::new(blocks, lift).map_err(graph_err_to_py)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     #[getter]
@@ -423,11 +749,22 @@ impl PyCyclicParityCheck {
     }
 
     #[getter]
+    fn check_offsets<'py>(&self, py: Python<'py>) -> PyArray1I64<'py> {
+        slice_to_i64_array(py, self.inner.check_offsets())
+    }
+
+    #[getter]
+    fn variable_offsets<'py>(&self, py: Python<'py>) -> PyArray1I64<'py> {
+        slice_to_i64_array(py, self.inner.variable_offsets())
+    }
+
+    #[getter]
     fn edge_list(&self, py: Python<'_>) -> Vec<(usize, usize)> {
+        let inner = Arc::clone(&self.inner);
         py.detach(|| {
-            let mut edges = Vec::with_capacity(self.inner.num_edges());
-            for c in 0..self.inner.num_checks() {
-                for v in self.inner.check_variables(c) {
+            let mut edges = Vec::with_capacity(inner.num_edges());
+            for c in 0..inner.num_checks() {
+                for v in inner.check_variables(c) {
                     edges.push((c, v));
                 }
             }
@@ -435,7 +772,8 @@ impl PyCyclicParityCheck {
         })
     }
 
-    fn check_neighbors(&self, check: usize) -> PyResult<Vec<usize>> {
+    fn check_neighbors(&self, check: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let check = extract_nonneg_usize(check, "check index", true)?;
         if check >= self.inner.num_checks() {
             return Err(PyIndexError::new_err(format!(
                 "check index {check} out of range for {} checks",
@@ -445,7 +783,8 @@ impl PyCyclicParityCheck {
         Ok(self.inner.check_variables(check).collect())
     }
 
-    fn variable_neighbors(&self, variable: usize) -> PyResult<Vec<usize>> {
+    fn variable_neighbors(&self, variable: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        let variable = extract_nonneg_usize(variable, "variable index", true)?;
         if variable >= self.inner.num_variables() {
             return Err(PyIndexError::new_err(format!(
                 "variable index {variable} out of range for {} variables",
@@ -456,46 +795,76 @@ impl PyCyclicParityCheck {
     }
 
     fn to_sparse(&self, py: Python<'_>) -> PyResult<PySparseParityCheck> {
-        let inner = py
-            .detach(|| self.inner.to_sparse())
-            .map_err(graph_err_to_py)?;
-        Ok(PySparseParityCheck { inner })
+        let inner = Arc::clone(&self.inner);
+        let sparse = py.detach(|| inner.to_sparse()).map_err(graph_err_to_py)?;
+        Ok(PySparseParityCheck {
+            inner: Arc::new(sparse),
+        })
     }
 
     fn check_degrees(&self) -> Vec<usize> {
-        check_degrees(&self.inner)
+        check_degrees(self.inner.as_ref())
     }
 
     fn variable_degrees(&self) -> Vec<usize> {
-        variable_degrees(&self.inner)
+        variable_degrees(self.inner.as_ref())
     }
 
     fn degree_distribution(&self) -> DegreeDistribution {
-        degree_distribution(&self.inner)
+        degree_distribution(self.inner.as_ref())
     }
 
     fn connected_components(&self, py: Python<'_>) -> ComponentList {
-        py.detach(|| connected_components(&self.inner))
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| connected_components(inner.as_ref()))
     }
 
     fn induced_subgraph(
         &self,
         py: Python<'_>,
-        checks: Vec<usize>,
-        variables: Vec<usize>,
+        checks: &Bound<'_, PyAny>,
+        variables: &Bound<'_, PyAny>,
     ) -> PyResult<PySparseParityCheck> {
-        let inner = py
-            .detach(|| induced_subgraph(&self.inner, &checks, &variables))
+        let checks = extract_usize_vec(checks, "check index", true)?;
+        let variables = extract_usize_vec(variables, "variable index", true)?;
+        let inner = Arc::clone(&self.inner);
+        let sub = py
+            .detach(|| induced_subgraph(inner.as_ref(), &checks, &variables))
             .map_err(graph_err_to_py)?;
-        Ok(PySparseParityCheck { inner })
+        Ok(PySparseParityCheck {
+            inner: Arc::new(sub),
+        })
     }
 
-    fn count_four_cycles(&self, py: Python<'_>) -> u64 {
-        py.detach(|| count_four_cycles(&self.inner))
+    fn count_four_cycles(&self, py: Python<'_>) -> u128 {
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| count_four_cycles(inner.as_ref()))
     }
 
-    fn girth(&self, py: Python<'_>) -> Option<usize> {
-        py.detach(|| girth(&self.inner))
+    #[pyo3(signature = (max_girth=None))]
+    fn girth(
+        &self,
+        py: Python<'_>,
+        max_girth: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<usize>> {
+        let limit = match max_girth {
+            Some(obj) => Some(extract_nonneg_usize(obj, "max_girth", false)?),
+            None => None,
+        };
+        let inner = Arc::clone(&self.inner);
+        py.detach(|| {
+            girth_bounded_cancellable(inner.as_ref(), limit, || {
+                Python::attach(|py| py.check_signals())
+            })
+        })
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> CyclicReduce<'py> {
+        let borrowed = slf.borrow();
+        (
+            slf.get_type(),
+            (borrowed.inner.base_blocks(), borrowed.inner.lift()),
+        )
     }
 
     fn __repr__(&self) -> String {

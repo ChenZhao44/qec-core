@@ -1,5 +1,6 @@
 use qec_gf2::SparseBinaryMatrix;
 
+use crate::error::{try_clone_slice, try_vec_elem, try_vec_with_capacity};
 use crate::{GraphError, TannerGraph};
 
 /// Bidirectional CSR+CSC binary parity-check Tanner graph.
@@ -35,7 +36,7 @@ impl SparseParityCheck {
                 "parity-check matrix rows must all have the same length".to_string(),
             ));
         }
-        let mut check_to_vars = vec![Vec::new(); h.len()];
+        let mut check_to_vars = try_vec_elem(Vec::new(), h.len())?;
         for (check, row) in h.iter().enumerate() {
             for (var, value) in row.iter().enumerate() {
                 if ((*value).into() & 1) != 0 {
@@ -54,10 +55,13 @@ impl SparseParityCheck {
         indices: &[usize],
         data_bits: Option<&[u8]>,
     ) -> Result<Self, GraphError> {
-        Self::validate_sparse_indptr(indptr, num_checks + 1, indices.len(), "CSR")?;
+        let expected_indptr = num_checks
+            .checked_add(1)
+            .ok_or_else(|| GraphError::Shape("CSR num_checks overflow".to_string()))?;
+        Self::validate_sparse_indptr(indptr, expected_indptr, indices.len(), "CSR")?;
         Self::validate_sparse_data(data_bits, indices.len(), "CSR")?;
 
-        let mut check_to_vars = vec![Vec::new(); num_checks];
+        let mut check_to_vars = try_vec_elem(Vec::new(), num_checks)?;
         for check in 0..num_checks {
             for cursor in indptr[check]..indptr[check + 1] {
                 let variable = indices[cursor];
@@ -83,10 +87,13 @@ impl SparseParityCheck {
         indices: &[usize],
         data_bits: Option<&[u8]>,
     ) -> Result<Self, GraphError> {
-        Self::validate_sparse_indptr(indptr, num_variables + 1, indices.len(), "CSC")?;
+        let expected_indptr = num_variables
+            .checked_add(1)
+            .ok_or_else(|| GraphError::Shape("CSC num_variables overflow".to_string()))?;
+        Self::validate_sparse_indptr(indptr, expected_indptr, indices.len(), "CSC")?;
         Self::validate_sparse_data(data_bits, indices.len(), "CSC")?;
 
-        let mut check_to_vars = vec![Vec::new(); num_checks];
+        let mut check_to_vars = try_vec_elem(Vec::new(), num_checks)?;
         for variable in 0..num_variables {
             for cursor in indptr[variable]..indptr[variable + 1] {
                 let check = indices[cursor];
@@ -106,7 +113,7 @@ impl SparseParityCheck {
 
     /// Build directly from a [`SparseBinaryMatrix`].
     pub fn from_binary_matrix(mat: &SparseBinaryMatrix) -> Result<Self, GraphError> {
-        let mut check_to_vars = Vec::with_capacity(mat.rows());
+        let mut check_to_vars = try_vec_with_capacity(mat.rows())?;
         for r in 0..mat.rows() {
             check_to_vars.push(mat.row(r).iter().map(|&c| c as usize).collect());
         }
@@ -119,7 +126,13 @@ impl SparseParityCheck {
         mut check_to_vars: Vec<Vec<usize>>,
     ) -> Result<Self, GraphError> {
         let num_checks = check_to_vars.len();
-        let mut check_offsets = Vec::with_capacity(num_checks + 1);
+        let check_offsets_len = num_checks
+            .checked_add(1)
+            .ok_or_else(|| GraphError::Shape("num_checks overflow".to_string()))?;
+        let var_offsets_len = num_variables
+            .checked_add(1)
+            .ok_or_else(|| GraphError::Shape("num_variables overflow".to_string()))?;
+        let mut check_offsets = try_vec_with_capacity(check_offsets_len)?;
         check_offsets.push(0);
         let mut check_vars = Vec::new();
         for (check, row) in check_to_vars.iter_mut().enumerate() {
@@ -147,16 +160,16 @@ impl SparseParityCheck {
         // CSC, variable-major, scattered from CSR positions by counting sort:
         // checks stay in strictly ascending order per variable.
         let edges = check_vars.len();
-        let mut variable_offsets = vec![0; num_variables + 1];
+        let mut variable_offsets = try_vec_elem(0usize, var_offsets_len)?;
         for &var in &check_vars {
             variable_offsets[var + 1] += 1;
         }
         for var in 0..num_variables {
             variable_offsets[var + 1] += variable_offsets[var];
         }
-        let mut variable_checks = vec![0; edges];
-        let mut variable_edge_to_check_edge = vec![0; edges];
-        let mut next = variable_offsets.clone();
+        let mut variable_checks = try_vec_elem(0usize, edges)?;
+        let mut variable_edge_to_check_edge = try_vec_elem(0usize, edges)?;
+        let mut next = try_clone_slice(&variable_offsets)?;
         for check in 0..num_checks {
             let start = check_offsets[check];
             for (slot, &var) in check_vars[start..check_offsets[check + 1]]

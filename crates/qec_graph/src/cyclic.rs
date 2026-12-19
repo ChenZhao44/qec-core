@@ -1,3 +1,4 @@
+use crate::error::try_vec_with_capacity;
 use crate::{GraphError, TannerGraph};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +11,8 @@ struct Block {
 
 /// Compact binary block-circulant (quasi-cyclic) parity-check topology without
 /// expanded edge adjacency arrays.
+///
+/// Only node offsets are expanded; topology storage is O(base edges + nodes).
 ///
 /// A shift `s` in block `(br, bc)` connects lifted check `br * lift + r` to
 /// variable `bc * lift + (r + s) % lift`. Each block may contain multiple
@@ -86,7 +89,7 @@ impl CyclicParityCheck {
         let max_check_degree = row_slots.iter().map(Vec::len).max().unwrap_or(0);
         let max_variable_degree = column_slots.iter().map(Vec::len).max().unwrap_or(0);
         let offsets = |slots: &[Vec<(usize, usize)>]| -> Result<Vec<usize>, GraphError> {
-            let mut offsets = Vec::with_capacity(slots.len() * lift + 1);
+            let mut offsets = try_vec_with_capacity(slots.len() * lift + 1)?;
             let mut cursor: usize = 0;
             offsets.push(cursor);
             for row in slots {

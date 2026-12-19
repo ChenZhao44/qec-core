@@ -13,7 +13,7 @@ pub use cyclic::CyclicParityCheck;
 pub use error::GraphError;
 pub use queries::{
     check_degrees, connected_components, count_four_cycles, degree_distribution, girth,
-    induced_subgraph, variable_degrees,
+    girth_bounded, girth_bounded_cancellable, induced_subgraph, variable_degrees,
 };
 pub use sparse::SparseParityCheck;
 pub use tanner::TannerGraph;

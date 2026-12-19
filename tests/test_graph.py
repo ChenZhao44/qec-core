@@ -1,9 +1,20 @@
 from __future__ import annotations
 
+import copy
+import pickle
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
 from qec_core import CSSCode, CyclicParityCheck, SparseParityCheck
+
+
+class _SubSparse(SparseParityCheck):
+    pass
+
+
+class _SubCyclic(CyclicParityCheck):
+    pass
 
 
 def _steane_h() -> np.ndarray:
@@ -35,17 +46,32 @@ def test_sparse_parity_check_constructors_and_queries() -> None:
     # Pairs of checks each share 2 variables -> 3 pairs * C(2,2) = 3 four-cycles.
     assert g.count_four_cycles() == 3
     assert g.girth() == 4
-    assert np.array_equal(g.to_scipy().toarray(), h)
+    assert g.girth(max_girth=4) == 4
+    assert g.girth(max_girth=3) is None
 
-    # CSR, CSC, and check_to_vars agree with from_matrix.
+    # Matrix exports & offset arrays.
+    assert isinstance(g.check_offsets, np.ndarray)
+    assert isinstance(g.variable_offsets, np.ndarray)
+    assert np.array_equal(g.to_scipy().toarray(), h)
+    assert np.array_equal(g.to_scipy_csr().toarray(), h)
+    assert np.array_equal(g.to_scipy_csc().toarray(), h)
+    assert np.array_equal(g.to_dense(), h)
+    assert len(g.edge_list) == 12
+
+    # CSR, CSC, and check_to_vars agree with from_matrix and compare equal.
     csr = sp.csr_matrix(h)
     csc = sp.csc_matrix(h)
     g_csr = SparseParityCheck.from_csr(3, 7, csr.indptr, csr.indices)
     g_csc = SparseParityCheck.from_csc(3, 7, csc.indptr, csc.indices)
     g_rows = SparseParityCheck.from_check_to_vars(7, [[0, 3, 4, 6], [1, 3, 5, 6], [2, 4, 5, 6]])
-    assert np.array_equal(g_csr.to_scipy().toarray(), h)
-    assert np.array_equal(g_csc.to_scipy().toarray(), h)
-    assert np.array_equal(g_rows.to_scipy().toarray(), h)
+    assert g_csr == g
+    assert g_csc == g
+    assert g_rows == g
+    assert g != SparseParityCheck.from_check_to_vars(7, [])
+
+    # Exact integral float data_bits accepted (parity with from_matrix).
+    g_f = SparseParityCheck.from_csr(1, 2, [0, 2], [0, 1], [1.0, 2.0])
+    assert np.array_equal(g_f.to_dense(), np.array([[1, 0]], dtype=np.uint8))
 
     # Induced subgraph drops variable 6 -> remaining checks share only 1 variable each -> 6-cycle!
     sub = g.induced_subgraph([0, 1, 2], [3, 4, 5])
@@ -53,6 +79,15 @@ def test_sparse_parity_check_constructors_and_queries() -> None:
     assert sub.shape == (3, 3)
     assert sub.count_four_cycles() == 0
     assert sub.girth() == 6
+    assert sub.girth(max_girth=4) is None
+    assert sub.girth(max_girth=6) == 6
+
+    # Empty shapes export cleanly in CSR, CSC, and dense.
+    for shape in [(0, 0), (0, 4), (4, 0)]:
+        empty = SparseParityCheck.from_matrix(np.zeros(shape, dtype=np.uint8))
+        assert empty.to_scipy_csr().shape == shape
+        assert empty.to_scipy_csc().shape == shape
+        assert empty.to_dense().shape == shape
 
 
 def test_cyclic_parity_check_round_trip_and_queries() -> None:
@@ -69,12 +104,19 @@ def test_cyclic_parity_check_round_trip_and_queries() -> None:
 
     mat = cyc.to_scipy()
     assert mat.shape == (14, 21)
-    rebuilt = CyclicParityCheck.from_matrix(mat, lift=7)
+    assert np.array_equal(cyc.to_scipy_csr().toarray(), mat.toarray())
+    assert np.array_equal(cyc.to_scipy_csc().toarray(), mat.toarray())
+    assert np.array_equal(cyc.to_dense(), mat.toarray())
+    rebuilt = CyclicParityCheck.from_matrix(mat, lift=np.int64(7))
+    assert rebuilt == cyc
     assert rebuilt.blocks == cyc.blocks
     assert len(cyc.edge_list) == 42
 
     sp_graph = cyc.to_sparse()
     assert isinstance(sp_graph, SparseParityCheck)
+    assert np.array_equal(cyc.check_offsets, sp_graph.check_offsets)
+    assert np.array_equal(cyc.variable_offsets, sp_graph.variable_offsets)
+    assert cyc.edge_list == sp_graph.edge_list
     assert cyc.check_degrees() == sp_graph.check_degrees()
     assert cyc.variable_degrees() == sp_graph.variable_degrees()
     assert cyc.degree_distribution() == sp_graph.degree_distribution()
@@ -103,12 +145,90 @@ def test_cyclic_from_css_code() -> None:
     hx_cyc = CyclicParityCheck([[[0, 1], [0, 1]]], 5)
     hz_cyc = CyclicParityCheck([[[0, 4], [0, 4]]], 5)
     code = CSSCode(hx_cyc.to_scipy(), hz_cyc.to_scipy(), name="toy_qc")
-    assert CyclicParityCheck.from_css_code(code, basis="x", lift=5).blocks == hx_cyc.blocks
-    assert CyclicParityCheck.from_css_code(code, basis="z", lift=5).blocks == hz_cyc.blocks
+    assert CyclicParityCheck.from_css_code(code, basis="x", lift=5) == hx_cyc
+    assert CyclicParityCheck.from_css_code(code, basis="z", lift=5) == hz_cyc
 
 
-def test_graph_error_paths() -> None:
+def test_subclass_preservation_equality_pickle_and_deepcopy() -> None:
+    h = _steane_h()
+    csr = sp.csr_matrix(h)
+    csc = sp.csc_matrix(h)
+
+    s1 = _SubSparse.from_matrix(h)
+    s2 = _SubSparse.from_csr(3, 7, csr.indptr, csr.indices)
+    s3 = _SubSparse.from_csc(3, 7, csc.indptr, csc.indices)
+    s4 = _SubSparse.from_check_to_vars(7, [[0, 3, 4, 6], [1, 3, 5, 6], [2, 4, 5, 6]])
+    sub = s1.induced_subgraph([0, 1], [0, 3, 4])
+    for obj in (s1, s2, s3, s4, sub):
+        assert type(obj) is _SubSparse
+    assert s1 == s2 == s3 == s4
+
+    # Pickle and deepcopy preserve type and value.
+    assert type(pickle.loads(pickle.dumps(s1))) is _SubSparse
+    assert pickle.loads(pickle.dumps(s1)) == s1
+    assert copy.deepcopy(s1) == s1
+    assert type(copy.deepcopy(s1)) is _SubSparse
+
+    c1 = _SubCyclic.from_matrix(CyclicParityCheck([[[0, 1]]], 5).to_scipy(), lift=5)
+    assert type(c1) is _SubCyclic
+    assert type(pickle.loads(pickle.dumps(c1))) is _SubCyclic
+    assert pickle.loads(pickle.dumps(c1)) == c1
+    assert copy.deepcopy(c1) == c1
+    assert c1 != s1
+
+
+def test_strict_validation_rejects_floats_strings_bools_negatives_and_huge_dims() -> None:
     g = SparseParityCheck.from_matrix(_steane_h())
+    cyc = CyclicParityCheck([[[0, 1]]], 5)
+
+    # B1: no silent float truncation or string coercion in indices or data_bits.
+    with pytest.raises(TypeError):
+        SparseParityCheck.from_csr(1, 2, [0, 1], [1.9])
+    with pytest.raises(TypeError):
+        SparseParityCheck.from_csr(1, 2, [0, 1], ["1"])
+    with pytest.raises(TypeError):
+        SparseParityCheck.from_csc(1, 2, [0, 1, 1], [0.5])
+    with pytest.raises(ValueError):
+        SparseParityCheck.from_csr(1, 2, [0, 2], [0, 1], [0.5, 1])
+    with pytest.raises(ValueError):
+        SparseParityCheck.from_csc(1, 2, [0, 1, 2], [0, 0], [0.5, 1])
+    with pytest.raises(TypeError):
+        g.induced_subgraph([1.7], [0])
+    with pytest.raises(TypeError):
+        cyc.induced_subgraph([0], ["1"])
+
+    # N5: reject bool as index, lift, or circulant shift.
+    with pytest.raises(TypeError):
+        g.check_neighbors(True)
+    with pytest.raises(TypeError):
+        CyclicParityCheck([[[True]]], 3)
+    with pytest.raises(TypeError):
+        CyclicParityCheck.from_matrix(cyc.to_scipy(), lift=True)
+    with pytest.raises(TypeError):
+        CyclicParityCheck([[[0]]], True)
+
+    # N3: negative indices raise IndexError (not OverflowError); negative shape/lift raises ValueError.
+    for fn in (
+        lambda: g.check_neighbors(-1),
+        lambda: g.variable_neighbors(-1),
+        lambda: g.induced_subgraph([-1], [0]),
+        lambda: g.induced_subgraph([0], [-1]),
+        lambda: SparseParityCheck.from_csr(1, 2, [0, 1], [-1]),
+        lambda: SparseParityCheck.from_check_to_vars(3, [[-1]]),
+        lambda: cyc.check_neighbors(-1),
+        lambda: cyc.variable_neighbors(-1),
+    ):
+        with pytest.raises(IndexError):
+            fn()
+
+    with pytest.raises(ValueError):
+        SparseParityCheck.from_csr(-1, 2, [0], [])
+    with pytest.raises(ValueError):
+        SparseParityCheck.from_csr(1, 2, [-1, 0], [])
+    with pytest.raises(ValueError):
+        g.girth(max_girth=-1)
+
+    # Out-of-range positive indices & invalid cyclic inputs.
     with pytest.raises(IndexError):
         g.check_neighbors(3)
     with pytest.raises(IndexError):
@@ -121,3 +241,15 @@ def test_graph_error_paths() -> None:
         CyclicParityCheck([], 5)
     with pytest.raises(ValueError):
         CyclicParityCheck.from_matrix(_steane_h(), lift=3)
+
+    # N1 + N2: huge dimensions and usize::MAX raise MemoryError/ValueError cleanly (no SIGABRT).
+    with pytest.raises(ValueError):
+        SparseParityCheck(2**64 - 1, 1, [0], [])
+    with pytest.raises(MemoryError):
+        SparseParityCheck.from_matrix(sp.csr_matrix((1, 2**44)))
+    with pytest.raises(MemoryError):
+        SparseParityCheck.from_check_to_vars(2**44, [])
+    with pytest.raises(MemoryError):
+        SparseParityCheck.from_csc(2**44, 0, [0], [])
+    with pytest.raises(MemoryError):
+        CyclicParityCheck([[[0]]], 2**44)

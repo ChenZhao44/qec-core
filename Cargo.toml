@@ -16,8 +16,9 @@ pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
 qec-gf2 = { path = "crates/qec_gf2" }
 qec-graph = { path = "crates/qec_graph" }
 
-# rustc < 1.98 strips release binaries with rust-objcopy, which can emit
-# misaligned __LINKEDIT entries that macOS dyld rejects (rust-lang/rust#157750).
+# TODO(rustc>=1.98): remove once rust-lang/rust#157750 is fixed (rustc < 1.98
+# strips release binaries with rust-objcopy, which can emit misaligned
+# __LINKEDIT entries that macOS dyld rejects).
 [profile.release]
 strip = false
 opt-level = 3
