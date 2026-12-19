@@ -1,0 +1,589 @@
+//! Bit-packed dense GF(2) matrices (row-major, 64 columns per word).
+//!
+//! Provides reduced row echelon form, rank, right kernel, coset reduction,
+//! batch syndrome checks, square linear solves, logical quotient bases, and
+//! canonical dual CSS logical operator bases. All operations are exact over GF(2).
+
+use crate::bits::{self, Word, WORD_BITS};
+use crate::Gf2Error;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitMat {
+    pub nrows: usize,
+    pub ncols: usize,
+    /// Number of `u64` words per row.
+    pub words: usize,
+    pub data: Vec<Word>,
+}
+
+#[inline]
+pub const fn words_for(ncols: usize) -> usize {
+    bits::words_for(ncols)
+}
+
+impl BitMat {
+    pub fn zeros(nrows: usize, ncols: usize) -> Self {
+        let words = words_for(ncols);
+        let len = nrows
+            .checked_mul(words)
+            .expect("BitMat dimensions overflow");
+        BitMat {
+            nrows,
+            ncols,
+            words,
+            data: vec![0; len],
+        }
+    }
+
+    pub fn identity(n: usize) -> Self {
+        let mut m = Self::zeros(n, n);
+        for i in 0..n {
+            m.set(i, i);
+        }
+        m
+    }
+
+    /// Build from a dense row-major byte buffer (LSB of each byte is used).
+    pub fn from_dense(nrows: usize, ncols: usize, buf: &[u8]) -> Self {
+        Self::try_from_dense(nrows, ncols, buf).expect("invalid dense buffer length")
+    }
+
+    /// Checked dense constructor; validates `buf.len() == nrows * ncols`.
+    pub fn try_from_dense(nrows: usize, ncols: usize, buf: &[u8]) -> Result<Self, Gf2Error> {
+        let expected = nrows
+            .checked_mul(ncols)
+            .ok_or_else(|| Gf2Error::Shape(format!("dimensions {nrows} x {ncols} overflow")))?;
+        if buf.len() != expected {
+            return Err(Gf2Error::Shape(format!(
+                "buffer length {} does not match {nrows} x {ncols}",
+                buf.len()
+            )));
+        }
+        let mut m = BitMat::zeros(nrows, ncols);
+        if ncols == 0 {
+            return Ok(m);
+        }
+        for r in 0..nrows {
+            let row = &buf[r * ncols..(r + 1) * ncols];
+            let base = r * m.words;
+            for (c, &b) in row.iter().enumerate() {
+                if b & 1 != 0 {
+                    m.data[base + (c >> 6)] |= 1u64 << (c & 63);
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    /// Build from rows given as lists of column indices (duplicates cancel).
+    pub fn from_supports(ncols: usize, rows: &[Vec<usize>]) -> Self {
+        Self::try_from_supports(ncols, rows).expect("column index out of range")
+    }
+
+    /// Checked sparse-row constructor (duplicates cancel mod 2).
+    pub fn try_from_supports(ncols: usize, rows: &[Vec<usize>]) -> Result<Self, Gf2Error> {
+        let mut m = BitMat::zeros(rows.len(), ncols);
+        for (r, cols) in rows.iter().enumerate() {
+            for &c in cols {
+                if c >= ncols {
+                    return Err(Gf2Error::Index(format!(
+                        "column index {c} in row {r} out of range for {ncols} columns"
+                    )));
+                }
+                m.flip(r, c);
+            }
+        }
+        Ok(m)
+    }
+
+    pub fn to_dense(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.nrows * self.ncols];
+        for r in 0..self.nrows {
+            let row = self.row(r);
+            let dst = &mut out[r * self.ncols..(r + 1) * self.ncols];
+            for c in bits::iter_ones(row) {
+                dst[c] = 1;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn row(&self, r: usize) -> &[Word] {
+        assert!(
+            r < self.nrows,
+            "row {r} out of range for {} rows",
+            self.nrows
+        );
+        &self.data[r * self.words..(r + 1) * self.words]
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, r: usize) -> &mut [Word] {
+        assert!(
+            r < self.nrows,
+            "row {r} out of range for {} rows",
+            self.nrows
+        );
+        let w = self.words;
+        &mut self.data[r * w..(r + 1) * w]
+    }
+
+    #[inline]
+    pub fn get(&self, r: usize, c: usize) -> bool {
+        assert!(
+            r < self.nrows && c < self.ncols,
+            "index ({r}, {c}) out of range for {} x {}",
+            self.nrows,
+            self.ncols
+        );
+        (self.data[r * self.words + (c >> 6)] >> (c & 63)) & 1 == 1
+    }
+
+    #[inline]
+    pub fn flip(&mut self, r: usize, c: usize) {
+        assert!(
+            r < self.nrows && c < self.ncols,
+            "index ({r}, {c}) out of range for {} x {}",
+            self.nrows,
+            self.ncols
+        );
+        self.data[r * self.words + (c >> 6)] ^= 1u64 << (c & 63);
+    }
+
+    #[inline]
+    pub fn set(&mut self, r: usize, c: usize) {
+        assert!(
+            r < self.nrows && c < self.ncols,
+            "index ({r}, {c}) out of range for {} x {}",
+            self.nrows,
+            self.ncols
+        );
+        self.data[r * self.words + (c >> 6)] |= 1u64 << (c & 63);
+    }
+
+    #[inline]
+    pub fn unset(&mut self, r: usize, c: usize) {
+        assert!(
+            r < self.nrows && c < self.ncols,
+            "index ({r}, {c}) out of range for {} x {}",
+            self.nrows,
+            self.ncols
+        );
+        self.data[r * self.words + (c >> 6)] &= !(1u64 << (c & 63));
+    }
+
+    pub fn swap_rows(&mut self, a: usize, b: usize) {
+        assert!(
+            a < self.nrows && b < self.nrows,
+            "row swap ({a}, {b}) out of range for {} rows",
+            self.nrows
+        );
+        if a == b || self.words == 0 {
+            return;
+        }
+        let w = self.words;
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        let (first, second) = self.data.split_at_mut(hi * w);
+        first[lo * w..(lo + 1) * w].swap_with_slice(&mut second[..w]);
+    }
+
+    /// `row[dst] ^= row[src]`, restricted to words `>= from_word`.
+    #[inline]
+    pub fn xor_rows(&mut self, src: usize, dst: usize, from_word: usize) {
+        assert!(
+            src < self.nrows && dst < self.nrows,
+            "xor_rows ({src}, {dst}) out of range for {} rows",
+            self.nrows
+        );
+        let w = self.words;
+        if src == dst || from_word >= w {
+            return;
+        }
+        if src < dst {
+            let (a, b) = self.data.split_at_mut(dst * w);
+            let s = &a[src * w..(src + 1) * w];
+            let d = &mut b[..w];
+            for k in from_word..w {
+                d[k] ^= s[k];
+            }
+        } else {
+            let (a, b) = self.data.split_at_mut(src * w);
+            let d = &mut a[dst * w..(dst + 1) * w];
+            let s = &b[..w];
+            for k in from_word..w {
+                d[k] ^= s[k];
+            }
+        }
+    }
+
+    pub fn row_weight(&self, r: usize) -> u32 {
+        self.row(r).iter().map(|x| x.count_ones()).sum()
+    }
+
+    /// Matrix transpose.
+    pub fn transpose(&self) -> Self {
+        let mut out = BitMat::zeros(self.ncols, self.nrows);
+        for r in 0..self.nrows {
+            for c in bits::iter_ones(self.row(r)) {
+                out.set(c, r);
+            }
+        }
+        out
+    }
+
+    /// Compute `self @ other^T (mod 2)` where `self` is `(m, k)` and `other` is `(n, k)`.
+    pub fn matmul_transpose(&self, other: &BitMat) -> Result<BitMat, Gf2Error> {
+        if self.ncols != other.ncols {
+            return Err(Gf2Error::Shape(format!(
+                "column count mismatch: {} != {}",
+                self.ncols, other.ncols
+            )));
+        }
+        let mut out = BitMat::zeros(self.nrows, other.nrows);
+        for i in 0..self.nrows {
+            let a = self.row(i);
+            for j in 0..other.nrows {
+                let b = other.row(j);
+                let parity: u32 = a.iter().zip(b).map(|(x, y)| (x & y).count_ones()).sum();
+                if parity & 1 == 1 {
+                    out.set(i, j);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compute `self @ other (mod 2)` where `self` is `(m, k)` and `other` is `(k, n)`.
+    pub fn matmul(&self, other: &BitMat) -> Result<BitMat, Gf2Error> {
+        if self.ncols != other.nrows {
+            return Err(Gf2Error::Shape(format!(
+                "incompatible shapes for matmul: ({}, {}) and ({}, {})",
+                self.nrows, self.ncols, other.nrows, other.ncols
+            )));
+        }
+        let mut out = BitMat::zeros(self.nrows, other.ncols);
+        for i in 0..self.nrows {
+            let a = self.row(i);
+            let dst = out.row_mut(i);
+            for k in bits::iter_ones(a) {
+                bits::xor_assign(dst, other.row(k));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `self @ other^T == 0 (mod 2)`.
+    pub fn is_orthogonal(&self, other: &BitMat) -> Result<bool, Gf2Error> {
+        if self.ncols != other.ncols {
+            return Err(Gf2Error::Shape(format!(
+                "column count mismatch: {} != {}",
+                self.ncols, other.ncols
+            )));
+        }
+        for i in 0..self.nrows {
+            let a = self.row(i);
+            for j in 0..other.nrows {
+                let b = other.row(j);
+                let parity: u32 = a.iter().zip(b).map(|(x, y)| (x & y).count_ones()).sum();
+                if parity & 1 != 0 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Batch syndrome check: for each row `v` of `vecs`, whether `self @ v == 0 (mod 2)`.
+    pub fn zero_syndrome(&self, vecs: &BitMat) -> Result<Vec<bool>, Gf2Error> {
+        if self.ncols != vecs.ncols {
+            return Err(Gf2Error::Shape(format!(
+                "column count mismatch: {} != {}",
+                self.ncols, vecs.ncols
+            )));
+        }
+        Ok((0..vecs.nrows)
+            .map(|i| {
+                let x = vecs.row(i);
+                (0..self.nrows).all(|j| {
+                    let parity: u32 = self
+                        .row(j)
+                        .iter()
+                        .zip(x)
+                        .map(|(a, b)| (a & b).count_ones())
+                        .sum();
+                    parity & 1 == 0
+                })
+            })
+            .collect())
+    }
+
+    /// In-place full reduced row echelon form. Returns pivot columns; rows
+    /// `[0, rank)` are the nonzero RREF rows, the rest are zero.
+    pub fn rref_in_place(&mut self) -> Vec<usize> {
+        let mut pivots = Vec::new();
+        let mut r = 0usize;
+        for c in 0..self.ncols {
+            if r == self.nrows {
+                break;
+            }
+            let wi = c >> 6;
+            let bit = 1u64 << (c & 63);
+            let mut p = None;
+            for i in r..self.nrows {
+                if self.data[i * self.words + wi] & bit != 0 {
+                    p = Some(i);
+                    break;
+                }
+            }
+            let Some(p) = p else {
+                continue;
+            };
+            self.swap_rows(r, p);
+            for i in 0..self.nrows {
+                if i != r && self.data[i * self.words + wi] & bit != 0 {
+                    self.xor_rows(r, i, wi);
+                }
+            }
+            pivots.push(c);
+            r += 1;
+        }
+        pivots
+    }
+
+    /// Nonzero RREF rows and pivot columns of a copy of `self`.
+    pub fn rref(&self) -> (BitMat, Vec<usize>) {
+        let mut m = self.clone();
+        let piv = m.rref_in_place();
+        m.nrows = piv.len();
+        m.data.truncate(piv.len() * m.words);
+        (m, piv)
+    }
+
+    pub fn rank(&self) -> usize {
+        self.clone().rref_in_place().len()
+    }
+
+    /// Basis of the right kernel `{v : self @ v = 0 (mod 2)}`, one basis vector per row.
+    pub fn kernel(&self) -> BitMat {
+        let (r, piv) = self.rref();
+        let n = self.ncols;
+        let mut is_piv = vec![false; n];
+        for &p in &piv {
+            is_piv[p] = true;
+        }
+        let free: Vec<usize> = (0..n).filter(|&c| !is_piv[c]).collect();
+        let mut free_idx = vec![usize::MAX; n];
+        for (i, &f) in free.iter().enumerate() {
+            free_idx[f] = i;
+        }
+        let mut k = BitMat::zeros(free.len(), n);
+        for (i, &f) in free.iter().enumerate() {
+            k.set(i, f);
+        }
+        for (ri, &p) in piv.iter().enumerate() {
+            for c in bits::iter_ones(r.row(ri)) {
+                if c < n && free_idx[c] != usize::MAX {
+                    k.flip(free_idx[c], p);
+                }
+            }
+        }
+        k
+    }
+
+    /// Solve `self @ X = rhs (mod 2)` for a square invertible binary matrix `self`.
+    pub fn solve_square(&self, rhs: &BitMat) -> Result<BitMat, Gf2Error> {
+        let n = self.nrows;
+        if self.ncols != n || rhs.nrows != n {
+            return Err(Gf2Error::Shape(format!(
+                "incompatible shapes for solve_square: A=({}, {}), B=({}, {})",
+                self.nrows, self.ncols, rhs.nrows, rhs.ncols
+            )));
+        }
+        let m = rhs.ncols;
+        if n == 0 {
+            return Ok(BitMat::zeros(0, m));
+        }
+        let mut aug = BitMat::zeros(n, n + m);
+        for r in 0..n {
+            for c in bits::iter_ones(self.row(r)) {
+                aug.set(r, c);
+            }
+            for c in bits::iter_ones(rhs.row(r)) {
+                aug.set(r, n + c);
+            }
+        }
+        let pivots = aug.rref_in_place();
+        if pivots.len() < n || pivots[n - 1] != n - 1 {
+            return Err(Gf2Error::Singular(
+                "matrix is singular over GF(2)".to_string(),
+            ));
+        }
+        let mut sol = BitMat::zeros(n, m);
+        for r in 0..n {
+            for c in bits::iter_ones(aug.row(r)) {
+                if c >= n {
+                    sol.set(r, c - n);
+                }
+            }
+        }
+        Ok(sol)
+    }
+
+    /// Return rows of `self` that extend `rowspace(subspace)` to `rowspace(self) + rowspace(subspace)`.
+    pub fn complement_basis(&self, subspace: &BitMat) -> Result<BitMat, Gf2Error> {
+        if self.ncols != subspace.ncols {
+            return Err(Gf2Error::Shape(format!(
+                "column count mismatch: {} != {}",
+                self.ncols, subspace.ncols
+            )));
+        }
+        let n = self.ncols;
+        if self.nrows == 0 {
+            return Ok(BitMat::zeros(0, n));
+        }
+        let (r_sub, piv_sub) = subspace.rref();
+        let mut work = self.clone();
+        if !piv_sub.is_empty() {
+            for r in 0..work.nrows {
+                let row = work.row_mut(r);
+                reduce_in_place(row, &r_sub, &piv_sub);
+            }
+        }
+        let mut orig_idx: Vec<usize> = (0..work.nrows).collect();
+        let mut chosen = Vec::new();
+        let mut row = 0usize;
+        for c in 0..n {
+            if row == work.nrows {
+                break;
+            }
+            let wi = c >> 6;
+            let bit = 1u64 << (c & 63);
+            let Some(piv) = (row..work.nrows).find(|&i| work.data[i * work.words + wi] & bit != 0)
+            else {
+                continue;
+            };
+            if piv != row {
+                work.swap_rows(row, piv);
+                orig_idx.swap(row, piv);
+            }
+            chosen.push(orig_idx[row]);
+            for i in (row + 1)..work.nrows {
+                if work.data[i * work.words + wi] & bit != 0 {
+                    work.xor_rows(row, i, wi);
+                }
+            }
+            row += 1;
+        }
+        let mut out = BitMat::zeros(chosen.len(), n);
+        for (dst_r, &src_r) in chosen.iter().enumerate() {
+            out.row_mut(dst_r).copy_from_slice(self.row(src_r));
+        }
+        Ok(out)
+    }
+
+    /// Reduced basis of the quotient `ker(h_check) / rowspace(h_stab)`.
+    pub fn logical_basis(h_check: &BitMat, h_stab: &BitMat) -> Result<BitMat, Gf2Error> {
+        if h_check.ncols != h_stab.ncols {
+            return Err(Gf2Error::Shape(format!(
+                "column count mismatch: {} != {}",
+                h_check.ncols, h_stab.ncols
+            )));
+        }
+        let n = h_check.ncols;
+        let (stab_rref, stab_pivots) = h_stab.rref();
+        let mut ker = h_check.kernel();
+        if ker.nrows == 0 {
+            return Ok(BitMat::zeros(0, n));
+        }
+        if !stab_pivots.is_empty() {
+            for r in 0..ker.nrows {
+                reduce_in_place(ker.row_mut(r), &stab_rref, &stab_pivots);
+            }
+        }
+        let (basis, _) = ker.rref();
+        Ok(basis)
+    }
+
+    /// Canonical symplectic dual logical operator bases `(Lx, Lz)` for a CSS code `(Hx, Hz)`.
+    ///
+    /// Validates `Hx @ Hz^T == 0 (mod 2)` and returns `(Lx, Lz)` such that:
+    /// - `Lx @ Hz^T == 0 (mod 2)`
+    /// - `Lz @ Hx^T == 0 (mod 2)`
+    /// - `Lx @ Lz^T == I_k (mod 2)`
+    pub fn css_logicals(hx: &BitMat, hz: &BitMat) -> Result<(BitMat, BitMat), Gf2Error> {
+        if hx.ncols != hz.ncols {
+            return Err(Gf2Error::Shape(format!(
+                "Hx and Hz column counts differ: {} != {}",
+                hx.ncols, hz.ncols
+            )));
+        }
+        if !hx.is_orthogonal(hz)? {
+            return Err(Gf2Error::Value(
+                "Hx and Hz are not orthogonal over GF(2): Hx @ Hz^T != 0".to_string(),
+            ));
+        }
+        let n = hx.ncols;
+        let ker_z = hz.kernel();
+        let lx = ker_z.complement_basis(hx)?;
+        let k = lx.nrows;
+        if k == 0 {
+            return Ok((BitMat::zeros(0, n), BitMat::zeros(0, n)));
+        }
+        let ker_x = hx.kernel();
+        let lz_raw = ker_x.complement_basis(hz)?;
+        if lz_raw.nrows != k {
+            return Err(Gf2Error::Value(format!(
+                "CSS logical dimension mismatch: dim(Lx)={k} != dim(Lz)={}",
+                lz_raw.nrows
+            )));
+        }
+        let gram = lx.matmul_transpose(&lz_raw)?;
+        let gram_inv = gram.solve_square(&BitMat::identity(k))?;
+        let lz = gram_inv.transpose().matmul(&lz_raw)?;
+        Ok((lx, lz))
+    }
+}
+
+/// Reduce `v` (bit-packed, length `== rref.words`) modulo the rowspace given by
+/// RREF rows and their pivot columns. Returns `true` iff the residual is zero.
+///
+/// Callers must ensure bits at or above `rref.ncols` in `v` are zero.
+pub fn reduce_in_place(v: &mut [Word], rref: &BitMat, pivots: &[usize]) -> bool {
+    assert_eq!(
+        v.len(),
+        rref.words,
+        "packed vector word length {} does not match matrix words {}",
+        v.len(),
+        rref.words
+    );
+    assert!(
+        pivots.len() <= rref.nrows,
+        "more pivots ({}) than RREF rows ({})",
+        pivots.len(),
+        rref.nrows
+    );
+    for (i, &p) in pivots.iter().enumerate() {
+        assert!(
+            p < rref.ncols,
+            "pivot column {p} out of range for {} columns",
+            rref.ncols
+        );
+        if (v[p >> 6] >> (p & 63)) & 1 == 1 {
+            let row = rref.row(i);
+            bits::xor_assign(v, row);
+        }
+    }
+    v.iter().all(|&x| x == 0)
+}
+
+/// Pack a dense byte slice (LSB per byte) into `words_for(ncols)` `u64` words.
+pub fn pack(buf: &[u8], ncols: usize) -> Vec<Word> {
+    let mut out = vec![0u64; words_for(ncols)];
+    for (c, &b) in buf.iter().take(ncols).enumerate() {
+        if b & 1 != 0 {
+            out[c / WORD_BITS] |= 1u64 << (c % WORD_BITS);
+        }
+    }
+    out
+}

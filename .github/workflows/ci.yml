@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy (qec-gf2)
+        run: cargo clippy -p qec-gf2 --all-targets -- -D warnings
+      - name: Unit & integration tests (qec-gf2)
+        run: cargo test -p qec-gf2 --release
+
+  python:
+    name: Python (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dev dependencies
+        run: uv sync --no-install-project
+      - name: Clippy (workspace including PyO3)
+        if: matrix.python == '3.12'
+        env:
+          PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build extension
+        run: uv run --no-sync maturin develop --release
+      - name: Lint & typecheck
+        if: matrix.python == '3.12'
+        run: |
+          uv run --no-sync ruff check python tests
+          uv run --no-sync pyright
+      - name: Pytest
+        run: uv run --no-sync pytest -q

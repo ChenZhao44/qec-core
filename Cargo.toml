@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/qec_gf2", "crates/qec_core_py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Chen Zhao <czhao.quantum@outlook.com>"]
+repository = "https://github.com/ChenZhao44/qec-core"
+
+[workspace.dependencies]
+numpy = "0.30.0"
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+qec-gf2 = { path = "crates/qec_gf2" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

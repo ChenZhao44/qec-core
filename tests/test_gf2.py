@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from qec_core import gf2
+
+
+def _steane() -> np.ndarray:
+    return np.array(
+        [
+            [1, 0, 0, 1, 1, 0, 1],
+            [0, 1, 0, 1, 0, 1, 1],
+            [0, 0, 1, 0, 1, 1, 1],
+        ],
+        dtype=np.uint8,
+    )
+
+
+def _toric_l2() -> tuple[np.ndarray, np.ndarray]:
+    hx = np.array(
+        [
+            [1, 1, 0, 0, 1, 0, 1, 0],
+            [1, 1, 0, 0, 0, 1, 0, 1],
+            [0, 0, 1, 1, 1, 0, 1, 0],
+            [0, 0, 1, 1, 0, 1, 0, 1],
+        ],
+        dtype=np.uint8,
+    )
+    hz = np.array(
+        [
+            [1, 0, 1, 0, 1, 1, 0, 0],
+            [0, 1, 0, 1, 1, 1, 0, 0],
+            [1, 0, 1, 0, 0, 0, 1, 1],
+            [0, 1, 0, 1, 0, 0, 1, 1],
+        ],
+        dtype=np.uint8,
+    )
+    return hx, hz
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_steane_and_toric_operations(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> None:
+    if not use_rust:
+        monkeypatch.setattr(gf2, "_core", None)
+    else:
+        pytest.importorskip("qec_core._core")
+
+    h = _steane()
+    assert gf2.rank(h) == 3
+    rows, piv = gf2.rref(h)
+    assert piv == [0, 1, 2]
+    assert rows.shape == (3, 7)
+
+    ker = gf2.kernel(h)
+    assert ker.shape == (4, 7)
+    assert np.all(gf2.zero_syndrome(h, ker))
+
+    basis, k = gf2.logical_basis(h, h)
+    assert k == 1
+    assert basis.shape == (1, 7)
+    assert np.all(gf2.zero_syndrome(h, basis))
+    assert not gf2.in_rowspace(basis[0], rows, piv)
+
+    lx, lz = gf2.css_logicals(h, h)
+    assert lx.shape == (1, 7)
+    assert lz.shape == (1, 7)
+    assert np.array_equal((lx @ lz.T) % 2, np.eye(1, dtype=np.uint8))
+
+    hx, hz = _toric_l2()
+    lx, lz = gf2.css_logicals(hx, hz)
+    assert lx.shape == (2, 8)
+    assert lz.shape == (2, 8)
+    assert not np.any((lx.astype(int) @ hz.astype(int).T) % 2)
+    assert not np.any((lz.astype(int) @ hx.astype(int).T) % 2)
+    assert np.array_equal((lx.astype(int) @ lz.astype(int).T) % 2, np.eye(2, dtype=np.uint8))
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_sparse_and_non_contiguous_inputs(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> None:
+    if not use_rust:
+        monkeypatch.setattr(gf2, "_core", None)
+    else:
+        pytest.importorskip("qec_core._core")
+
+    h = _steane()
+    h_csr = sp.csr_matrix(h)
+    rows_d, piv_d = gf2.rref(h)
+    rows_s, piv_s = gf2.rref(h_csr)
+    assert piv_d == piv_s
+    assert np.array_equal(rows_d, rows_s)
+    assert gf2.rank(h_csr) == 3
+    assert np.array_equal(gf2.kernel(h_csr), gf2.kernel(h))
+    assert np.all(gf2.in_rowspace_batch(h_csr, rows_s, piv_s))
+    assert np.all(gf2.zero_syndrome(h_csr, sp.csr_matrix(gf2.kernel(h))))
+
+    # Non-contiguous slice (Fortran-ordered / strided) and values > 1 mod 2.
+    h_big = np.zeros((6, 14), dtype=np.int64)
+    h_big[::2, ::2] = h * 3 + 2
+    sub = h_big[::2, ::2]
+    assert not sub.flags["C_CONTIGUOUS"]
+    rows_sub, piv_sub = gf2.rref(sub)
+    assert piv_sub == piv_d
+    assert np.array_equal(rows_sub, rows_d)
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_empty_and_edge_shapes(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> None:
+    if not use_rust:
+        monkeypatch.setattr(gf2, "_core", None)
+    else:
+        pytest.importorskip("qec_core._core")
+
+    for shape in [(0, 0), (0, 5), (5, 0), (0, 130), (130, 0)]:
+        m = np.zeros(shape, dtype=np.uint8)
+        assert gf2.rank(m) == 0
+        rows, piv = gf2.rref(m)
+        assert rows.shape == (0, shape[1])
+        assert piv == []
+        ker = gf2.kernel(m)
+        assert ker.shape == (shape[1], shape[1])
+        assert np.array_equal(ker, np.eye(shape[1], dtype=np.uint8))
+
+    # Empty batch inputs.
+    h = _steane()
+    rows, piv = gf2.rref(h)
+    empty_vecs = np.zeros((0, 7), dtype=np.uint8)
+    assert gf2.reduce_batch(empty_vecs, rows, piv).shape == (0, 7)
+    assert gf2.in_rowspace_batch(empty_vecs, rows, piv).shape == (0,)
+    assert gf2.zero_syndrome(h, empty_vecs).shape == (0,)
+
+    # Empty square solve.
+    x = gf2.solve_square(np.zeros((0, 0), dtype=np.uint8), np.zeros((0, 3), dtype=np.uint8))
+    assert x.shape == (0, 3)
+
+    # Zero-logical CSS code (k = 0): Hx = I_4, Hz = 0.
+    lx, lz = gf2.css_logicals(np.eye(4, dtype=np.uint8), np.zeros((0, 4), dtype=np.uint8))
+    assert lx.shape == (0, 4)
+    assert lz.shape == (0, 4)
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_error_validation(monkeypatch: pytest.MonkeyPatch, use_rust: bool) -> None:
+    if not use_rust:
+        monkeypatch.setattr(gf2, "_core", None)
+    else:
+        pytest.importorskip("qec_core._core")
+
+    h = _steane()
+    rows, piv = gf2.rref(h)
+    with pytest.raises(ValueError):
+        gf2.rref(np.zeros((7,), dtype=np.uint8))
+    with pytest.raises(ValueError):
+        gf2.in_rowspace_batch(np.zeros((2, 6), dtype=np.uint8), rows, piv)
+    with pytest.raises(ValueError):
+        gf2.reduce_batch(np.zeros((2, 7), dtype=np.uint8), rows, [0, 1, 2, 3])
+    with pytest.raises(ValueError):
+        gf2.reduce_batch(np.zeros((2, 7), dtype=np.uint8), rows, [-1])
+    with pytest.raises(ValueError):
+        gf2.reduce_batch(np.zeros((2, 7), dtype=np.uint8), rows, [7])
+    with pytest.raises(ValueError):
+        gf2.zero_syndrome(h, np.zeros((2, 6), dtype=np.uint8))
+    with pytest.raises(ValueError):
+        gf2.solve_square(np.ones((2, 2), dtype=np.uint8), np.eye(2, dtype=np.uint8))
+    with pytest.raises(ValueError):
+        gf2.solve_square(np.eye(2, dtype=np.uint8), np.eye(3, dtype=np.uint8))
+    with pytest.raises(ValueError):
+        gf2.css_logicals(np.array([[1, 0, 0]], dtype=np.uint8), np.array([[1, 0, 0]], dtype=np.uint8))
+    with pytest.raises(ValueError):
+        gf2.logical_basis(np.zeros((1, 4), dtype=np.uint8), np.zeros((1, 5), dtype=np.uint8))
+
+
+@settings(max_examples=80, deadline=None)
+@given(st.integers(1, 40), st.integers(1, 140), st.integers(0, 2**32 - 1))
+def test_rust_matches_numpy_differential(r: int, c: int, seed: int) -> None:
+    pytest.importorskip("qec_core._core")
+    rng = np.random.default_rng(seed)
+    m = (rng.random((r, c)) < 0.3).astype(np.uint8)
+
+    rows_rs, piv_rs = gf2.rref(m)
+    rows_py, piv_py = gf2._rref_py(m)
+    assert piv_rs == piv_py
+    assert np.array_equal(rows_rs, rows_py)
+    assert gf2.rank(m) == len(piv_rs)
+
+    ker_rs = gf2.kernel(m)
+    ker_py = gf2._kernel_py(m)
+    assert np.array_equal(ker_rs, ker_py)
+    assert ker_rs.shape[0] == c - len(piv_rs)
+    assert not np.any((m.astype(np.int64) @ ker_rs.astype(np.int64).T) % 2)
+    assert gf2.rank(ker_rs) == ker_rs.shape[0]
+
+    vecs = (rng.random((6, c)) < 0.5).astype(np.uint8)
+    red_rs = gf2.reduce_batch(vecs, rows_rs, piv_rs)
+    red_py = np.array([gf2.reduce(v, rows_py, piv_py) for v in vecs], dtype=np.uint8)
+    assert np.array_equal(red_rs, red_py)
+
+    mem_rs = gf2.in_rowspace_batch(vecs, rows_rs, piv_rs)
+    mem_py = np.array([gf2.in_rowspace(v, rows_py, piv_py) for v in vecs], dtype=bool)
+    assert np.array_equal(mem_rs, mem_py)
+    assert np.all(gf2.in_rowspace_batch(m, rows_rs, piv_rs))
+
+    zs_rs = gf2.zero_syndrome(m, vecs)
+    zs_expected = ~np.any((vecs.astype(np.int64) @ m.astype(np.int64).T) % 2, axis=1)
+    assert np.array_equal(zs_rs, zs_expected)
+
+
+@settings(max_examples=40, deadline=None)
+@given(st.integers(1, 70), st.integers(1, 10), st.integers(0, 2**32 - 1))
+def test_solve_square_and_css_differential(n: int, rhs_cols: int, seed: int) -> None:
+    pytest.importorskip("qec_core._core")
+    rng = np.random.default_rng(seed)
+
+    # Invertible A = L @ U over GF(2).
+    lower = np.tril((rng.random((n, n)) < 0.3).astype(np.uint8), -1) | np.eye(n, dtype=np.uint8)
+    upper = np.triu((rng.random((n, n)) < 0.3).astype(np.uint8), 1) | np.eye(n, dtype=np.uint8)
+    a = ((lower.astype(np.int64) @ upper.astype(np.int64)) % 2).astype(np.uint8)
+    b = (rng.random((n, rhs_cols)) < 0.5).astype(np.uint8)
+
+    x_rs = gf2.solve_square(a, b)
+    x_py = gf2._solve_square_py(a, b)
+    assert np.array_equal(x_rs, x_py)
+    assert np.array_equal((a.astype(np.int64) @ x_rs.astype(np.int64)) % 2, b)
+
+    # Construct valid orthogonal CSS pair: pick Hx, then sample Hz from ker(Hx).
+    rx = max(1, n // 4)
+    hx = (rng.random((rx, n)) < 0.25).astype(np.uint8)
+    ker_x = gf2.kernel(hx)
+    if ker_x.shape[0] > 0:
+        rz = max(1, ker_x.shape[0] // 2)
+        coeffs = (rng.random((rz, ker_x.shape[0])) < 0.3).astype(np.uint8)
+        hz = ((coeffs.astype(np.int64) @ ker_x.astype(np.int64)) % 2).astype(np.uint8)
+    else:
+        hz = np.zeros((0, n), dtype=np.uint8)
+
+    lx_rs, lz_rs = gf2.css_logicals(hx, hz)
+    lx_py, lz_py = gf2._css_logicals_py(hx, hz)
+    k_expected = n - gf2.rank(hx) - gf2.rank(hz)
+    assert lx_rs.shape == (k_expected, n)
+    assert lz_rs.shape == (k_expected, n)
+    assert np.array_equal(lx_rs, lx_py)
+    assert np.array_equal(lz_rs, lz_py)
+    if k_expected > 0:
+        assert not np.any((lx_rs.astype(np.int64) @ hz.astype(np.int64).T) % 2)
+        assert not np.any((lz_rs.astype(np.int64) @ hx.astype(np.int64).T) % 2)
+        assert np.array_equal(
+            (lx_rs.astype(np.int64) @ lz_rs.astype(np.int64).T) % 2,
+            np.eye(k_expected, dtype=np.uint8),
+        )
+
+    lb_rs, k_rs = gf2.logical_basis(hz, hx)
+    lb_py = gf2._logical_basis_py(hz, hx)
+    assert k_rs == k_expected
+    assert np.array_equal(lb_rs, lb_py)
