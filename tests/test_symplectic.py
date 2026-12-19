@@ -104,3 +104,48 @@ def test_random_stabilizer_symplectic_logicals(n: int, seed: int) -> None:
         assert not np.any(symplectic.symplectic_product(lz, lz))
         assert np.array_equal(symplectic.symplectic_product(lx, lz), np.eye(k, dtype=np.uint8))
         assert gf2.rank(np.vstack([s, lx, lz])) == r_s + 2 * k
+
+
+def test_symplectic_rust_and_python_bit_identical_across_word_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("qec_core._core")
+    rng = np.random.default_rng(777)
+
+    # Case-insensitive, whitespace, empty, and non-ASCII error handling for Pauli parsing.
+    assert np.array_equal(
+        symplectic.pauli_to_symplectic("  i x y z _  ".replace(" ", "")),
+        symplectic.pauli_to_symplectic("IXYZ_"),
+    )
+    assert np.array_equal(
+        symplectic.pauli_to_symplectic("  ixyz_  "),
+        symplectic.pauli_to_symplectic("IXYZ_"),
+    )
+    assert symplectic.pauli_to_symplectic("").shape == (0,)
+    assert symplectic.pauli_to_symplectic(["", ""]).shape == (2, 0)
+    with pytest.raises(ValueError, match="Invalid Pauli character"):
+        symplectic.pauli_to_symplectic("XΩZ")
+    with pytest.raises(ValueError, match="row 1, index 1"):
+        symplectic.pauli_to_symplectic(["IX", "XΩ"])
+
+    for n in (1, 63, 64, 65, 130):
+        u = rng.integers(0, 2, size=(11, 2 * n), dtype=np.uint8)
+        v = rng.integers(0, 2, size=(13, 2 * n), dtype=np.uint8)
+        prod_rs = symplectic.symplectic_product(u, v)
+
+        # Build a commuting stabilizer set (pure X generators) to compare logicals bit-for-bit.
+        s = np.zeros((min(5, n), 2 * n), dtype=np.uint8)
+        for r in range(s.shape[0]):
+            s[r, r] = 1
+            if n > 64:
+                s[r, 64] = 1
+        lx_rs, lz_rs = symplectic.symplectic_logicals(s)
+
+        monkeypatch.setattr(gf2, "_core", None)
+        prod_py = symplectic.symplectic_product(u, v)
+        lx_py, lz_py = symplectic.symplectic_logicals(s)
+        monkeypatch.undo()
+
+        assert np.array_equal(prod_rs, prod_py)
+        assert np.array_equal(lx_rs, lx_py)
+        assert np.array_equal(lz_rs, lz_py)

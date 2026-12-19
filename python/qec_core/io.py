@@ -268,7 +268,7 @@ def read_mtx(path: str | Path, *, allow_duplicates: bool = False) -> sp.csr_matr
     if len(lines) - 1 < nnz:
         raise ValueError(f"{p}: expected {nnz} coordinate lines, found {len(lines) - 1}")
 
-    seen: set[tuple[int, int]] = set()
+    seen: set[tuple[int, int]] | None = None if allow_duplicates else set()
     rows: list[int] = []
     cols: list[int] = []
     for ln in lines[1 : 1 + nnz]:
@@ -285,9 +285,10 @@ def read_mtx(path: str | Path, *, allow_duplicates: bool = False) -> sp.csr_matr
             raise ValueError(
                 f"{p}: skew-symmetric MatrixMarket matrix cannot contain diagonal entry ({r + 1}, {c + 1})"
             )
-        if not allow_duplicates and (r, c) in seen:
-            raise ValueError(f"{p}: duplicate coordinate ({r + 1}, {c + 1})")
-        seen.add((r, c))
+        if seen is not None:
+            if (r, c) in seen:
+                raise ValueError(f"{p}: duplicate coordinate ({r + 1}, {c + 1})")
+            seen.add((r, c))
 
         bit = 1
         if not is_pattern and len(parts) >= 3:
@@ -297,9 +298,10 @@ def read_mtx(path: str | Path, *, allow_duplicates: bool = False) -> sp.csr_matr
             rows.append(r)
             cols.append(c)
             if symmetric and r != c:
-                if not allow_duplicates and (c, r) in seen:
-                    raise ValueError(f"{p}: symmetric duplicate ({c + 1}, {r + 1})")
-                seen.add((c, r))
+                if seen is not None:
+                    if (c, r) in seen:
+                        raise ValueError(f"{p}: symmetric duplicate ({c + 1}, {r + 1})")
+                    seen.add((c, r))
                 rows.append(c)
                 cols.append(r)
 

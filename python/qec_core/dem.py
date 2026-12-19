@@ -243,6 +243,35 @@ class DEMProblem:
         self._h_csc_cache: sp.csc_matrix | None = None
         self._l_csc_cache: sp.csc_matrix | None = None
 
+    @classmethod
+    def _from_validated(
+        cls,
+        col_dets: tuple[tuple[int, ...], ...],
+        col_obs: tuple[tuple[int, ...], ...],
+        num_detectors: int,
+        num_observables: int,
+        *,
+        probabilities: NDArray[np.float64] | None = None,
+        name: str | None = None,
+        dem_text: str | None = None,
+        circuit_text: str | None = None,
+    ) -> DEMProblem:
+        """Internal constructor skipping re-validation on already canonicalized columns."""
+        obj = cls.__new__(cls)
+        obj._col_dets = col_dets
+        obj._col_obs = col_obs
+        obj._num_detectors = num_detectors
+        obj._num_observables = num_observables
+        if probabilities is not None:
+            probabilities.setflags(write=False)
+        obj._probabilities = probabilities
+        obj._name = name
+        obj._dem_text = dem_text
+        obj._circuit_text = circuit_text
+        obj._h_csc_cache = None
+        obj._l_csc_cache = None
+        return obj
+
     # ------------------------------------------------------------------ builders
 
     @classmethod
@@ -264,15 +293,16 @@ class DEMProblem:
         no, nl = int(l_csc.shape[0]), int(l_csc.shape[1])
         if nh != nl:
             raise ValueError(f"H and L must have the same number of mechanisms: {nh} != {nl}")
-        col_dets = [
-            h_csc.indices[int(h_csc.indptr[j]) : int(h_csc.indptr[j + 1])].tolist()
+        col_dets = tuple(
+            tuple(h_csc.indices[int(h_csc.indptr[j]) : int(h_csc.indptr[j + 1])].tolist())
             for j in range(nh)
-        ]
-        col_obs = [
-            l_csc.indices[int(l_csc.indptr[j]) : int(l_csc.indptr[j + 1])].tolist()
+        )
+        col_obs = tuple(
+            tuple(l_csc.indices[int(l_csc.indptr[j]) : int(l_csc.indptr[j + 1])].tolist())
             for j in range(nl)
-        ]
-        return cls(col_dets, col_obs, nd, no, probabilities=probabilities, name=name)
+        )
+        probs = None if probabilities is None else _validate_probabilities(probabilities, nh)
+        return cls._from_validated(col_dets, col_obs, nd, no, probabilities=probs, name=name)
 
     @classmethod
     def from_stim(
@@ -314,8 +344,8 @@ class DEMProblem:
             )
 
         flat = dem.flattened()
-        col_dets: list[list[int]] = []
-        col_obs: list[list[int]] = []
+        col_dets: list[tuple[int, ...]] = []
+        col_obs: list[tuple[int, ...]] = []
         probs: list[float] = []
         dropped_any = False
         saw_separator = False
@@ -353,29 +383,32 @@ class DEMProblem:
                     os_.symmetric_difference_update((target.val,))
                 else:
                     raise ValueError(f"unsupported DEM target {target!r} in {inst}")
-            col_dets.append(sorted(ds))
-            col_obs.append(sorted(os_))
+            col_dets.append(tuple(sorted(ds)))
+            col_obs.append(tuple(sorted(os_)))
             probs.append(p)
 
         raw_dem_text = None if (dropped_any or saw_separator or merge_duplicates) else str(flat)
-        pb = cls(
-            col_dets,
-            col_obs,
-            flat.num_detectors,
-            flat.num_observables,
-            probabilities=probs,
+        probs_arr = np.asarray(probs, dtype=np.float64)
+        pb = cls._from_validated(
+            tuple(col_dets),
+            tuple(col_obs),
+            int(flat.num_detectors),
+            int(flat.num_observables),
+            probabilities=probs_arr,
             name=name,
             dem_text=raw_dem_text,
             circuit_text=circuit_text,
         )
         if merge_duplicates:
             merged = merge_duplicate_mechanisms(pb, drop_empty=True).problem
-            return cls(
-                merged.col_dets,
-                merged.col_obs,
-                merged.num_detectors,
-                merged.num_observables,
-                probabilities=merged.probabilities,
+            return cls._from_validated(
+                merged._col_dets,
+                merged._col_obs,
+                merged._num_detectors,
+                merged._num_observables,
+                probabilities=None
+                if merged._probabilities is None
+                else merged._probabilities.copy(),
                 name=name,
                 circuit_text=circuit_text,
             )
@@ -578,15 +611,32 @@ class DEMProblem:
         exact finite integral floats reduced modulo 2 via ``x & 1``).
         """
         e = _binary_vector_1d(error, self.num_mechanisms, "error")
-        h_csc, l_csc = self._build_csc_pair()
         if self.num_mechanisms == 0:
             return (
                 np.zeros(self._num_detectors, dtype=np.uint8),
                 np.zeros(self._num_observables, dtype=np.uint8),
             )
+        nz = np.flatnonzero(e)
+        if nz.size == 0:
+            return (
+                np.zeros(self._num_detectors, dtype=np.uint8),
+                np.zeros(self._num_observables, dtype=np.uint8),
+            )
+        if nz.size <= 256 or nz.size * 16 < self.num_mechanisms:
+            syn = np.zeros(self._num_detectors, dtype=np.uint8)
+            obs = np.zeros(self._num_observables, dtype=np.uint8)
+            col_dets = self._col_dets
+            col_obs = self._col_obs
+            for j in nz.tolist():
+                for d in col_dets[j]:
+                    syn[d] ^= 1
+                for o in col_obs[j]:
+                    obs[o] ^= 1
+            return syn, obs
+        h_csc, l_csc = self._build_csc_pair()
         e_i64 = e.astype(np.int64, copy=False)
-        syn = np.asarray((h_csc.astype(np.int64) @ e_i64) & 1, dtype=np.uint8)
-        obs = np.asarray((l_csc.astype(np.int64) @ e_i64) & 1, dtype=np.uint8)
+        syn = np.asarray((h_csc @ e_i64) & 1, dtype=np.uint8)
+        obs = np.asarray((l_csc @ e_i64) & 1, dtype=np.uint8)
         return np.ascontiguousarray(syn), np.ascontiguousarray(obs)
 
     def verify_correction(
@@ -845,28 +895,34 @@ class DEMReduction:
 
 
 def _composite_columns(
-    cols: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
+    unique_cols: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
 ) -> set[int]:
-    """Columns equal to the disjoint union of two other present columns (e.g. Y = X + Z)."""
-    sig = set(cols)
+    """Indices in ``unique_cols`` equal to the disjoint union of two other present columns."""
+    sig = set(unique_cols)
     by_det: dict[int, list[int]] = {}
-    for j, (ds, _) in enumerate(cols):
+    det_sets: list[frozenset[int]] = []
+    obs_sets: list[frozenset[int]] = []
+    for j, (ds, os_) in enumerate(unique_cols):
+        det_sets.append(frozenset(ds))
+        obs_sets.append(frozenset(os_))
         for d in ds:
             by_det.setdefault(d, []).append(j)
     comp: set[int] = set()
-    for j, (ds, os_) in enumerate(cols):
-        if len(ds) + len(os_) < 2 or not ds:
+    for j, (ds, os_) in enumerate(unique_cols):
+        tot = len(ds) + len(os_)
+        if tot < 2 or not ds:
             continue
-        s_set = set(ds)
-        o_set = set(os_)
-        for a in by_det.get(ds[0], ()):
+        s_set = det_sets[j]
+        o_set = obs_sets[j]
+        d_min = min(ds, key=lambda d: len(by_det[d]))
+        for a in by_det[d_min]:
             if a == j:
                 continue
-            da, oa = cols[a]
-            if len(da) + len(oa) >= len(ds) + len(os_):
+            da, oa = unique_cols[a]
+            if len(da) + len(oa) >= tot:
                 continue
-            da_set = set(da)
-            oa_set = set(oa)
+            da_set = det_sets[a]
+            oa_set = obs_sets[a]
             if da_set <= s_set and oa_set <= o_set:
                 rest = (tuple(sorted(s_set - da_set)), tuple(sorted(o_set - oa_set)))
                 if rest != ((), ()) and rest in sig:
@@ -876,11 +932,11 @@ def _composite_columns(
 
 
 def _candidate_removable(
-    cols: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
+    unique_cols: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
     num_detectors: int,
 ) -> list[list[int]]:
     """Detector components built from non-composite mechanisms that touch no observable."""
-    comp = _composite_columns(cols)
+    comp = _composite_columns(unique_cols)
     parent = list(range(num_detectors))
 
     def find(a: int) -> int:
@@ -889,7 +945,7 @@ def _candidate_removable(
             a = parent[a]
         return a
 
-    for j, (ds, _) in enumerate(cols):
+    for j, (ds, _) in enumerate(unique_cols):
         if j in comp or len(ds) < 2:
             continue
         r0 = find(ds[0])
@@ -898,9 +954,11 @@ def _candidate_removable(
             if r != r0:
                 parent[r] = r0
 
-    obs_roots = {find(d) for j, (ds, os_) in enumerate(cols) if os_ and j not in comp for d in ds}
+    obs_roots = {
+        find(d) for j, (ds, os_) in enumerate(unique_cols) if os_ and j not in comp for d in ds
+    }
     groups: dict[int, list[int]] = {}
-    used = {d for ds, _ in cols for d in ds}
+    used = {d for ds, _ in unique_cols for d in ds}
     for d in sorted(used):
         r = find(d)
         if r not in obs_roots:
@@ -934,6 +992,27 @@ def _project(
     return best, ok
 
 
+def _projection_has_pure_reps(
+    unique_cols: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
+    removed: set[int],
+    *,
+    drop_empty: bool = True,
+) -> bool:
+    """Whether every non-empty projected class retains at least one pure column."""
+    has_pure: dict[tuple[tuple[int, ...], tuple[int, ...]], bool] = {}
+    for ds, os_ in unique_cols:
+        kd = tuple(d for d in ds if d not in removed)
+        key = (kd, os_)
+        if drop_empty and key == ((), ()):
+            continue
+        pure = len(kd) == len(ds)
+        if pure:
+            has_pure[key] = True
+        elif key not in has_pure:
+            has_pure[key] = False
+    return all(has_pure.values())
+
+
 def merge_duplicate_mechanisms(
     pb: DEMProblem,
     *,
@@ -946,9 +1025,7 @@ def merge_duplicate_mechanisms(
     no detector and flip no observable are dropped.
     """
     cols = list(zip(pb.col_dets, pb.col_obs, strict=True))
-    best, ok = _project(cols, set(), drop_empty=drop_empty)
-    assert ok
-    return _build_reduction(pb, cols, set(), best, drop_empty=drop_empty)
+    return _build_reduction(pb, cols, set(), drop_empty=drop_empty)
 
 
 def reduce_dem(pb: DEMProblem, *, sector: bool = True) -> DEMReduction:
@@ -965,47 +1042,59 @@ def reduce_dem(pb: DEMProblem, *, sector: bool = True) -> DEMReduction:
     cols = list(zip(pb.col_dets, pb.col_obs, strict=True))
     removed: set[int] = set()
     if sector and pb.num_observables > 0:
-        groups = _candidate_removable(cols, pb.num_detectors)
+        unique_cols = list(dict.fromkeys(cols))
+        groups = _candidate_removable(unique_cols, pb.num_detectors)
         all_cand = {d for g in groups for d in g}
         if all_cand:
-            _, ok = _project(cols, all_cand, drop_empty=True)
-            if ok:
+            if _projection_has_pure_reps(unique_cols, all_cand, drop_empty=True):
                 removed = all_cand
             else:
                 for g in sorted(groups, key=len, reverse=True):
                     trial = removed | set(g)
-                    _, ok = _project(cols, trial, drop_empty=True)
-                    if ok:
+                    if _projection_has_pure_reps(unique_cols, trial, drop_empty=True):
                         removed = trial
-    best, ok = _project(cols, removed, drop_empty=True)
-    assert ok
-    return _build_reduction(pb, cols, removed, best, drop_empty=True)
+    return _build_reduction(pb, cols, removed, drop_empty=True)
 
 
 def _build_reduction(
     pb: DEMProblem,
     cols: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
     removed: set[int],
-    best: dict[tuple[tuple[int, ...], tuple[int, ...]], int | None],
     *,
     drop_empty: bool,
 ) -> DEMReduction:
     keep_dets = [d for d in range(pb.num_detectors) if d not in removed]
     new_id = {d: i for i, d in enumerate(keep_dets)}
+    best: dict[tuple[tuple[int, ...], tuple[int, ...]], int | None] = {}
     members_by_key: dict[tuple[tuple[int, ...], tuple[int, ...]], list[int]] = {}
-    for j, (ds, os_) in enumerate(cols):
-        kd = tuple(d for d in ds if d not in removed)
-        key = (kd, os_)
-        if drop_empty and key == ((), ()):
-            continue
-        members_by_key.setdefault(key, []).append(j)
+    if removed:
+        for j, (ds, os_) in enumerate(cols):
+            kd = tuple(d for d in ds if d not in removed)
+            key = (kd, os_)
+            if drop_empty and key == ((), ()):
+                continue
+            members_by_key.setdefault(key, []).append(j)
+            cur = best.get(key)
+            if cur is None:
+                best[key] = j if len(kd) == len(ds) else None
+    else:
+        for j, key in enumerate(cols):
+            if drop_empty and key == ((), ()):
+                continue
+            members = members_by_key.get(key)
+            if members is None:
+                members_by_key[key] = [j]
+                best[key] = j
+            else:
+                members.append(j)
 
-    raw_probs = pb.probabilities
+    assert all(v is not None for v in best.values())
+    raw_probs = pb._probabilities
     rep: list[int] = []
     projected_classes: list[tuple[int, ...]] = []
     red_probs: list[float] | None = [] if raw_probs is not None else None
-    cd: list[list[int]] = []
-    co: list[list[int]] = []
+    cd: list[tuple[int, ...]] = []
+    co: list[tuple[int, ...]] = []
 
     ordered = sorted(
         ((key, rep_idx) for key, rep_idx in best.items() if rep_idx is not None),
@@ -1016,16 +1105,23 @@ def _build_reduction(
         rep.append(rep_idx)
         projected_classes.append(tuple(members))
         if red_probs is not None and raw_probs is not None:
-            red_probs.append(parity_probability(float(raw_probs[k]) for k in members))
-        cd.append([new_id[d] for d in kd])
-        co.append(list(os_))
+            if len(members) == 1:
+                red_probs.append(float(raw_probs[members[0]]))
+            else:
+                q = 0.0
+                for k in members:
+                    p = float(raw_probs[k])
+                    q = p * (1.0 - q) + (1.0 - p) * q
+                red_probs.append(q + 0.0)
+        cd.append(tuple(new_id[d] for d in kd) if removed else kd)
+        co.append(os_)
 
-    red = DEMProblem(
-        cd,
-        co,
+    red = DEMProblem._from_validated(
+        tuple(cd),
+        tuple(co),
         len(keep_dets),
         pb.num_observables,
-        probabilities=red_probs,
+        probabilities=None if red_probs is None else np.asarray(red_probs, dtype=np.float64),
         name=(pb.name or "dem") + ":reduced",
     )
     stats: dict[str, Any] = {
@@ -1059,10 +1155,10 @@ def fold_dem(pb: DEMProblem, slice_width: SupportsIndex) -> DEMProblem:
             f"slice_width must be a positive integer dividing num_detectors ({pb.num_detectors}), "
             f"got {width}"
         )
-    folded_dets = [
+    folded_dets = tuple(
         _mod2_indices((d % width for d in ds), width, "detector index") for ds in pb.col_dets
-    ]
-    return DEMProblem(
+    )
+    return DEMProblem._from_validated(
         folded_dets,
         pb.col_obs,
         width,

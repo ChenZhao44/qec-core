@@ -53,7 +53,9 @@ def _to_binary_array(arr: NDArray[Any]) -> NDArray[np.uint8]:
     if np.issubdtype(arr.dtype, np.bool_):
         return np.ascontiguousarray(arr, dtype=np.uint8)
     if np.issubdtype(arr.dtype, np.integer):
-        return np.ascontiguousarray((arr & 1).astype(np.uint8, copy=False))
+        out = np.array(arr, dtype=np.uint8, order="C", copy=True)
+        out &= 1
+        return out
     if np.issubdtype(arr.dtype, np.floating):
         if arr.size == 0:
             return np.zeros(arr.shape, dtype=np.uint8)
@@ -106,6 +108,49 @@ def as_binary_dense(mat: Any) -> NDArray[np.uint8]:
     return _to_binary_array(arr)
 
 
+def _as_binary_dense_readonly(mat: Any) -> NDArray[np.uint8]:
+    """Zero-copy C-contiguous uint8 view for Rust kernels (which reduce mod 2 via `b & 1`)."""
+    if (
+        isinstance(mat, np.ndarray)
+        and mat.ndim == 2
+        and mat.dtype == np.uint8
+        and mat.flags.c_contiguous
+    ):
+        return mat
+    return as_binary_dense(mat)
+
+
+def _as_binary_1d_readonly(vec: Any) -> NDArray[np.uint8]:
+    if (
+        isinstance(vec, np.ndarray)
+        and vec.ndim == 1
+        and vec.dtype == np.uint8
+        and vec.flags.c_contiguous
+    ):
+        return vec
+    return _as_binary_1d(vec)
+
+
+def _as_binary_2d_batch_readonly(vecs: Any) -> NDArray[np.uint8]:
+    if isinstance(vecs, np.ndarray) and vecs.dtype == np.uint8 and vecs.flags.c_contiguous:
+        if vecs.ndim == 2:
+            return vecs
+        if vecs.ndim == 1:
+            return vecs[np.newaxis, :]
+    return _as_binary_2d_batch(vecs)
+
+
+def _normalize_rref_rows_readonly(rref_rows: Any, ncols: int) -> NDArray[np.uint8]:
+    if (
+        isinstance(rref_rows, np.ndarray)
+        and rref_rows.ndim == 2
+        and rref_rows.dtype == np.uint8
+        and rref_rows.flags.c_contiguous
+    ):
+        return rref_rows
+    return _normalize_rref_rows(rref_rows, ncols)
+
+
 def as_binary_csr(mat: Any) -> sp.csr_matrix:
     """Convert a 2D dense array or sparse matrix to canonical binary CSR (uint8, explicit 1s).
 
@@ -113,6 +158,25 @@ def as_binary_csr(mat: Any) -> sp.csr_matrix:
     modulo 2 rather than saturating via logical OR.
     """
     if sp.issparse(mat):
+        if (
+            type(mat) is sp.csr_matrix
+            and mat.ndim == 2
+            and mat.dtype == np.uint8
+            and mat.has_canonical_format
+            and mat.has_sorted_indices
+            and mat.data.shape[0] == mat.nnz
+            and mat.indices.shape[0] == mat.nnz
+        ):
+            if mat.nnz == 0:
+                out = sp.csr_matrix(mat.shape, dtype=np.uint8)
+                out.has_sorted_indices = True
+                out.has_canonical_format = True
+                return out
+            if bool(np.all(mat.data == 1)):
+                out = mat.copy()
+                out.has_sorted_indices = True
+                out.has_canonical_format = True
+                return out
         coo = mat.tocoo(copy=True)
         if coo.ndim != 2:
             raise ValueError(f"Expected 2D matrix, got shape {coo.shape}")
@@ -334,44 +398,84 @@ def _css_logicals_py(
     return lx, lz
 
 
+def _matmul(a_mat: NDArray[np.uint8], b_mat: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """Internal GF(2) matrix product ``A @ B (mod 2)`` using Rust when available."""
+    if _core is not None:
+        return _core.gf2_matmul(np.ascontiguousarray(a_mat), np.ascontiguousarray(b_mat))
+    return np.ascontiguousarray(
+        (a_mat.astype(np.int64) @ b_mat.astype(np.int64)) & 1, dtype=np.uint8
+    )
+
+
+def _matmul_transpose(a_mat: NDArray[np.uint8], b_mat: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """Internal GF(2) matrix product ``A @ B.T (mod 2)`` using Rust when available."""
+    if _core is not None:
+        return _core.gf2_matmul_transpose(np.ascontiguousarray(a_mat), np.ascontiguousarray(b_mat))
+    return np.ascontiguousarray(
+        (a_mat.astype(np.int64) @ b_mat.astype(np.int64).T) & 1, dtype=np.uint8
+    )
+
+
 def rref(mat: Any) -> tuple[NDArray[np.uint8], list[int]]:
     """Reduced row echelon form over GF(2).
 
     Returns ``(rows, pivot_cols)``: the nonzero RREF rows and the pivot column
     index of each row.
     """
+    if _core is not None:
+        dense = _as_binary_dense_readonly(mat)
+        if dense.shape[0] == 0 or dense.shape[1] == 0:
+            return np.zeros((0, dense.shape[1]), dtype=np.uint8), []
+        rows, piv = _core.gf2_rref(dense)
+        return rows, list(piv)
     dense = as_binary_dense(mat)
     if dense.shape[0] == 0 or dense.shape[1] == 0:
         return np.zeros((0, dense.shape[1]), dtype=np.uint8), []
-    if _core is not None:
-        rows, piv = _core.gf2_rref(dense)
-        return rows, list(piv)
     return _rref_py(dense)
 
 
 def rank(mat: Any) -> int:
     """Rank of ``mat`` over GF(2)."""
+    if _core is not None:
+        if sp.issparse(mat):
+            csr = as_binary_csr(mat)
+            shape = csr.shape
+            assert shape is not None and len(shape) == 2
+            m, n = int(shape[0]), int(shape[1])
+            if m == 0 or n == 0:
+                return 0
+            return int(_core.gf2_rank_csr(m, n, csr.indptr, csr.indices))
+        dense = _as_binary_dense_readonly(mat)
+        if dense.shape[0] == 0 or dense.shape[1] == 0:
+            return 0
+        return int(_core.gf2_rank(dense))
     dense = as_binary_dense(mat)
     if dense.shape[0] == 0 or dense.shape[1] == 0:
         return 0
-    if _core is not None:
-        return int(_core.gf2_rank(dense))
     _, pivots = _rref_py(dense)
     return len(pivots)
 
 
 def kernel(mat: Any) -> NDArray[np.uint8]:
     """Right kernel basis of ``mat`` over GF(2): rows span ``{v : mat @ v = 0 (mod 2)}``."""
+    if _core is not None:
+        dense = _as_binary_dense_readonly(mat)
+        if dense.shape[0] == 0:
+            return np.eye(dense.shape[1], dtype=np.uint8)
+        return _core.gf2_kernel(dense)
     dense = as_binary_dense(mat)
     if dense.shape[0] == 0:
         return np.eye(dense.shape[1], dtype=np.uint8)
-    if _core is not None:
-        return _core.gf2_kernel(dense)
     return _kernel_py(dense)
 
 
 def reduce(v: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> NDArray[np.uint8]:
     """Reduce 1D binary vector ``v`` modulo the rowspace ``(rref_rows, pivot_cols)``."""
+    if _core is not None:
+        vec = _as_binary_1d_readonly(v)
+        rows = _normalize_rref_rows_readonly(rref_rows, vec.shape[0])
+        pivots = _normalize_pivots(pivot_cols, vec.shape[0])
+        return np.ascontiguousarray(_core.gf2_reduce(rows, pivots, vec[np.newaxis, :])[0])
     vec = _as_binary_1d(v)
     rows = _normalize_rref_rows(rref_rows, vec.shape[0])
     pivots = _normalize_pivots(pivot_cols, vec.shape[0])
@@ -380,11 +484,14 @@ def reduce(v: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> NDArray[np.uint
 
 def reduce_batch(V: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> NDArray[np.uint8]:
     """Vectorized coset reduction for each row of 2D matrix ``V``."""
+    if _core is not None:
+        vecs = _as_binary_2d_batch_readonly(V)
+        rows = _normalize_rref_rows_readonly(rref_rows, vecs.shape[1])
+        pivots = _normalize_pivots(pivot_cols, vecs.shape[1])
+        return _core.gf2_reduce(rows, pivots, vecs)
     vecs = _as_binary_2d_batch(V)
     rows = _normalize_rref_rows(rref_rows, vecs.shape[1])
     pivots = _normalize_pivots(pivot_cols, vecs.shape[1])
-    if _core is not None:
-        return _core.gf2_reduce(rows, pivots, vecs)
     if len(pivots) > rows.shape[0]:
         raise ValueError("more pivots than RREF rows")
     if rows.shape[1] != vecs.shape[1]:
@@ -396,28 +503,40 @@ def reduce_batch(V: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> NDArray[n
 
 def in_rowspace(v: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> bool:
     """True iff 1D vector ``v`` lies in the rowspace ``(rref_rows, pivot_cols)``."""
+    if _core is not None:
+        vec = _as_binary_1d_readonly(v)
+        rows = _normalize_rref_rows_readonly(rref_rows, vec.shape[0])
+        pivots = _normalize_pivots(pivot_cols, vec.shape[0])
+        return bool(_core.gf2_in_rowspace(rows, pivots, vec[np.newaxis, :])[0])
     return not bool(np.any(reduce(v, rref_rows, pivot_cols)))
 
 
 def in_rowspace_batch(V: Any, rref_rows: Any, pivot_cols: Sequence[int]) -> NDArray[np.bool_]:
     """Vectorized rowspace membership for every row of ``V``."""
+    if _core is not None:
+        vecs = _as_binary_2d_batch_readonly(V)
+        rows = _normalize_rref_rows_readonly(rref_rows, vecs.shape[1])
+        pivots = _normalize_pivots(pivot_cols, vecs.shape[1])
+        return np.asarray(_core.gf2_in_rowspace(rows, pivots, vecs), dtype=bool)
     vecs = _as_binary_2d_batch(V)
     rows = _normalize_rref_rows(rref_rows, vecs.shape[1])
     pivots = _normalize_pivots(pivot_cols, vecs.shape[1])
-    if _core is not None:
-        return np.asarray(_core.gf2_in_rowspace(rows, pivots, vecs), dtype=bool)
     res = reduce_batch(vecs, rows, pivots)
     return ~np.any(res, axis=1)
 
 
 def zero_syndrome(H: Any, V: Any) -> NDArray[np.bool_]:
     """Batch syndrome test: for each row ``v`` of ``V``, whether ``H @ v == 0 (mod 2)``."""
+    if _core is not None:
+        hm = _as_binary_dense_readonly(H)
+        vecs = _as_binary_2d_batch_readonly(V)
+        if hm.shape[1] != vecs.shape[1]:
+            raise ValueError(f"column count mismatch: {hm.shape[1]} != {vecs.shape[1]}")
+        return np.asarray(_core.gf2_zero_syndrome(hm, vecs), dtype=bool)
     hm = as_binary_dense(H)
     vecs = _as_binary_2d_batch(V)
     if hm.shape[1] != vecs.shape[1]:
         raise ValueError(f"column count mismatch: {hm.shape[1]} != {vecs.shape[1]}")
-    if _core is not None:
-        return np.asarray(_core.gf2_zero_syndrome(hm, vecs), dtype=bool)
     if vecs.shape[0] == 0:
         return np.zeros(0, dtype=bool)
     if hm.shape[0] == 0:
@@ -428,10 +547,12 @@ def zero_syndrome(H: Any, V: Any) -> NDArray[np.bool_]:
 
 def solve_square(a_mat: Any, b_mat: Any) -> NDArray[np.uint8]:
     """Solve ``A @ X = B (mod 2)`` for square invertible binary matrix ``A``."""
+    if _core is not None:
+        return _core.gf2_solve_square(
+            _as_binary_dense_readonly(a_mat), _as_binary_dense_readonly(b_mat)
+        )
     a_bin = as_binary_dense(a_mat)
     b_bin = as_binary_dense(b_mat)
-    if _core is not None:
-        return _core.gf2_solve_square(a_bin, b_bin)
     return _solve_square_py(a_bin, b_bin)
 
 
@@ -441,11 +562,13 @@ def logical_basis(h_check: Any, h_stab: Any) -> tuple[NDArray[np.uint8], int]:
     Validates ``h_check @ h_stab.T == 0 (mod 2)`` (i.e. ``rowspace(h_stab) <= ker(h_check)``).
     Returns ``(L, k)`` where ``L`` has ``k`` rows in RREF form spanning the quotient.
     """
-    hc = as_binary_dense(h_check)
-    hs = as_binary_dense(h_stab)
     if _core is not None:
-        basis = _core.gf2_logical_basis(hc, hs)
+        basis = _core.gf2_logical_basis(
+            _as_binary_dense_readonly(h_check), _as_binary_dense_readonly(h_stab)
+        )
     else:
+        hc = as_binary_dense(h_check)
+        hs = as_binary_dense(h_stab)
         basis = _logical_basis_py(hc, hs)
     return basis, int(basis.shape[0])
 
@@ -462,10 +585,10 @@ def css_logicals(hx: Any, hz: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8]
     additionally satisfy ``Lx|_{F_Z} = e_L`` and ``Lz|_{P_Z} = 0``, where
     ``P_Z`` and ``F_Z`` are the pivot and free columns of ``rref(Hz)``.
     """
+    if _core is not None:
+        return _core.gf2_css_logicals(_as_binary_dense_readonly(hx), _as_binary_dense_readonly(hz))
     hx_d = as_binary_dense(hx)
     hz_d = as_binary_dense(hz)
-    if _core is not None:
-        return _core.gf2_css_logicals(hx_d, hz_d)
     return _css_logicals_py(hx_d, hz_d)
 
 

@@ -542,3 +542,32 @@ def test_stim_repeat_shift_coordinates_and_decomposed_handling() -> None:
         DEMProblem.from_stim("not a dem")
     with pytest.raises(TypeError):
         dem.flatten_dem("not a dem")
+
+
+def test_eval_error_dense_high_degree_no_uint8_overflow_and_sparse_parity() -> None:
+    # 300 mechanisms all triggering detector 0 (> 256 so uint8 accumulation would overflow).
+    n_mech = 300
+    col_dets = [[0] for _ in range(n_mech)]
+    col_obs = [[0] if j % 3 == 0 else [] for j in range(n_mech)]
+    pb = DEMProblem(col_dets, col_obs, 2, 1)
+
+    # Dense error triggering all 300 mechanisms (even -> detector 0 parity = 0; 100 obs -> parity = 0).
+    e_all = np.ones(n_mech, dtype=np.uint8)
+    syn_all, obs_all = pb.eval_error(e_all)
+    assert np.array_equal(syn_all, np.array([0, 0], dtype=np.uint8))
+    assert np.array_equal(obs_all, np.array([0], dtype=np.uint8))
+
+    # 299 mechanisms (odd -> detector 0 parity = 1; 99 obs -> parity = 1).
+    e_299 = np.ones(n_mech, dtype=np.uint8)
+    e_299[0] = 0
+    syn_299, obs_299 = pb.eval_error(e_299)
+    assert np.array_equal(syn_299, np.array([1, 0], dtype=np.uint8))
+    assert np.array_equal(obs_299, np.array([1], dtype=np.uint8))
+
+    # Sparse error (weight 5) agrees with support-based syndrome / observable_flips.
+    e_sparse = np.zeros(n_mech, dtype=np.uint8)
+    sup = [0, 3, 6, 7, 299]
+    e_sparse[sup] = 1
+    syn_s, obs_s = pb.eval_error(e_sparse)
+    assert tuple(np.flatnonzero(syn_s).tolist()) == pb.syndrome(sup)
+    assert tuple(np.flatnonzero(obs_s).tolist()) == pb.observable_flips(sup)

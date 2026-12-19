@@ -40,11 +40,27 @@ _CHAR_TO_XZ: dict[str, tuple[int, int]] = {
     "Z": (0, 1),
     "Y": (1, 1),
 }
-_XZ_TO_CHAR = "IXZY"
+_XZ_TO_ASCII = np.frombuffer(b"IXZY", dtype=np.uint8)
+_ASCII_TO_X = np.full(256, 255, dtype=np.uint8)
+_ASCII_TO_Z = np.zeros(256, dtype=np.uint8)
+for _ch, (_xb, _zb) in _CHAR_TO_XZ.items():
+    for _variant in (_ch, _ch.lower()):
+        _code = ord(_variant)
+        _ASCII_TO_X[_code] = _xb
+        _ASCII_TO_Z[_code] = _zb
+_ASCII_TO_X.setflags(write=False)
+_ASCII_TO_Z.setflags(write=False)
 
 
 def _as_symplectic_2d(mat: Any) -> NDArray[np.uint8]:
     arr = gf2._as_binary_2d_batch(mat)
+    if arr.shape[1] % 2 != 0:
+        raise ValueError(f"Symplectic matrix must have even width 2n, got {arr.shape[1]}")
+    return arr
+
+
+def _as_symplectic_2d_readonly(mat: Any) -> NDArray[np.uint8]:
+    arr = gf2._as_binary_2d_batch_readonly(mat)
     if arr.shape[1] % 2 != 0:
         raise ValueError(f"Symplectic matrix must have even width 2n, got {arr.shape[1]}")
     return arr
@@ -72,6 +88,15 @@ def symplectic_product(u: Any, v: Any) -> NDArray[np.uint8]:
     (shape ``(r, 2n)``). Returns a contiguous ``uint8`` array of shape ``(r_u, r_v)``
     with entries in ``{0, 1}``.
     """
+    core = gf2._core
+    if core is not None:
+        u_arr = _as_symplectic_2d_readonly(u)
+        v_arr = _as_symplectic_2d_readonly(v)
+        if u_arr.shape[1] != v_arr.shape[1]:
+            raise ValueError(f"Symplectic width mismatch: {u_arr.shape[1]} != {v_arr.shape[1]}")
+        if u_arr.shape[0] == 0 or v_arr.shape[0] == 0 or u_arr.shape[1] == 0:
+            return np.zeros((u_arr.shape[0], v_arr.shape[0]), dtype=np.uint8)
+        return core.gf2_symplectic_product(u_arr, v_arr)
     u_arr = _as_symplectic_2d(u)
     v_arr = _as_symplectic_2d(v)
     if u_arr.shape[1] != v_arr.shape[1]:
@@ -124,6 +149,14 @@ def symplectic_weights(u_mat: Any) -> NDArray[np.intp]:
     return np.count_nonzero(arr[:, :n] | arr[:, n:], axis=1).astype(np.intp)
 
 
+def _raise_invalid_pauli_char(s: str, row: int | None = None) -> None:
+    for i, ch in enumerate(s):
+        if ch.upper() not in _CHAR_TO_XZ:
+            if row is None:
+                raise ValueError(f"Invalid Pauli character {ch!r} at index {i}")
+            raise ValueError(f"Invalid Pauli character {ch!r} at row {row}, index {i}")
+
+
 def pauli_to_symplectic(paulis: str | Sequence[str], *, n: int | None = None) -> NDArray[np.uint8]:
     """Convert a Pauli string (or sequence of Pauli strings) to binary symplectic form.
 
@@ -134,20 +167,26 @@ def pauli_to_symplectic(paulis: str | Sequence[str], *, n: int | None = None) ->
     stripping surrounding whitespace.
     """
     if isinstance(paulis, str):
-        s = paulis.strip().upper()
+        s = paulis.strip()
         if n is not None and len(s) != n:
             raise ValueError(f"Expected Pauli string of length {n}, got {len(s)}")
         width = len(s)
-        out = np.zeros(2 * width, dtype=np.uint8)
-        for i, ch in enumerate(s):
-            xz = _CHAR_TO_XZ.get(ch)
-            if xz is None:
-                raise ValueError(f"Invalid Pauli character {ch!r} at index {i}")
-            out[i] = xz[0]
-            out[width + i] = xz[1]
+        if width == 0:
+            return np.zeros(0, dtype=np.uint8)
+        try:
+            raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
+        except UnicodeEncodeError:
+            _raise_invalid_pauli_char(s)
+            raise AssertionError("unreachable") from None
+        xs = _ASCII_TO_X[raw]
+        if bool(np.any(xs == 255)):
+            _raise_invalid_pauli_char(s)
+        out = np.empty(2 * width, dtype=np.uint8)
+        out[:width] = xs
+        out[width:] = _ASCII_TO_Z[raw]
         return out
 
-    items = [p.strip().upper() for p in paulis]
+    items = [p.strip() for p in paulis]
     if not items:
         width = 0 if n is None else n
         if width < 0:
@@ -156,16 +195,26 @@ def pauli_to_symplectic(paulis: str | Sequence[str], *, n: int | None = None) ->
     width = len(items[0]) if n is None else n
     if width < 0:
         raise ValueError(f"n must be non-negative, got {width}")
-    out = np.zeros((len(items), 2 * width), dtype=np.uint8)
     for r, s in enumerate(items):
         if len(s) != width:
             raise ValueError(f"Pauli string at row {r} has length {len(s)}, expected {width}")
-        for i, ch in enumerate(s):
-            xz = _CHAR_TO_XZ.get(ch)
-            if xz is None:
-                raise ValueError(f"Invalid Pauli character {ch!r} at row {r}, index {i}")
-            out[r, i] = xz[0]
-            out[r, width + i] = xz[1]
+    nrows = len(items)
+    if width == 0:
+        return np.zeros((nrows, 0), dtype=np.uint8)
+    joined = "".join(items)
+    try:
+        raw2d = np.frombuffer(joined.encode("ascii"), dtype=np.uint8).reshape(nrows, width)
+    except UnicodeEncodeError:
+        for r, s in enumerate(items):
+            _raise_invalid_pauli_char(s, row=r)
+        raise AssertionError("unreachable") from None
+    xs2d = _ASCII_TO_X[raw2d]
+    if bool(np.any(xs2d == 255)):
+        bad_row = int(np.flatnonzero(np.any(xs2d == 255, axis=1))[0])
+        _raise_invalid_pauli_char(items[bad_row], row=bad_row)
+    out = np.empty((nrows, 2 * width), dtype=np.uint8)
+    out[:, :width] = xs2d
+    out[:, width:] = _ASCII_TO_Z[raw2d]
     return out
 
 
@@ -177,9 +226,10 @@ def symplectic_to_pauli(u: Any, n: int | None = None) -> str:
     inferred_n = arr.shape[0] // 2
     if n is not None and inferred_n != n:
         raise ValueError(f"Expected length 2*n={2 * n}, got {arr.shape[0]}")
-    a = arr[:inferred_n]
-    b = arr[inferred_n:]
-    return "".join(_XZ_TO_CHAR[int(x) + 2 * int(z)] for x, z in zip(a, b, strict=True))
+    if inferred_n == 0:
+        return ""
+    codes = arr[:inferred_n] + (arr[inferred_n:] << 1)
+    return _XZ_TO_ASCII[codes].tobytes().decode("ascii")
 
 
 def symplectic_logicals(s_mat: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
@@ -196,7 +246,8 @@ def symplectic_logicals(s_mat: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8
     n = s.shape[1] // 2
     if not symplectic_is_commuting(s):
         raise ValueError("Stabilizer generators do not mutually commute")
-    rank_s = gf2.rank(s)
+    s_rref, s_piv = gf2.rref(s)
+    rank_s = len(s_piv)
     k = n - rank_s
     if k == 0:
         return np.zeros((0, 2 * n), dtype=np.uint8), np.zeros((0, 2 * n), dtype=np.uint8)
@@ -206,7 +257,6 @@ def symplectic_logicals(s_mat: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8
     normalizer = gf2.kernel(s_twisted)
 
     # Reduce normalizer modulo rowspace(S) and extract 2k independent logical representatives.
-    s_rref, s_piv = gf2.rref(s)
     reduced = gf2.reduce_batch(normalizer, s_rref, s_piv) if s_piv else normalizer
     quotient, _ = gf2.rref(reduced)
     if quotient.shape[0] != 2 * k:
@@ -215,6 +265,10 @@ def symplectic_logicals(s_mat: Any) -> tuple[NDArray[np.uint8], NDArray[np.uint8
         )
 
     # Symplectic Gram-Schmidt over GF(2) on the 2k-dimensional non-degenerate quotient.
+    core = gf2._core
+    if core is not None:
+        return core.gf2_symplectic_gram_schmidt(np.ascontiguousarray(quotient))
+
     pool = [quotient[i].copy() for i in range(2 * k)]
     lx_rows: list[NDArray[np.uint8]] = []
     lz_rows: list[NDArray[np.uint8]] = []

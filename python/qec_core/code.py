@@ -48,10 +48,13 @@ def _is_identity_mod2_product(a: sp.csr_matrix, b: sp.csr_matrix) -> bool:
     return bool(np.array_equal(rows, np.arange(k)) and np.array_equal(cols, np.arange(k)))
 
 
-def _quotient_rank(basis: sp.csr_matrix, stab: sp.csr_matrix) -> int:
+def _quotient_rank(
+    basis: sp.csr_matrix, stab: sp.csr_matrix, *, stab_rank: int | None = None
+) -> int:
     """Rank of ``rowspace(basis) / (rowspace(basis) ∩ rowspace(stab))``."""
     stacked = sp.vstack([stab, basis], format="csr")
-    return gf2.rank(stacked) - gf2.rank(stab)
+    base_rank = gf2.rank(stab) if stab_rank is None else stab_rank
+    return gf2.rank(stacked) - base_rank
 
 
 def _dual_partner(
@@ -64,9 +67,9 @@ def _dual_partner(
     other_raw, k_other = gf2.logical_basis(h_check_other, h_stab_other)
     if k_other != k:
         raise ValueError(f"CSS logical dimension mismatch: {k} != {k_other}")
-    gram = ((given_l.astype(np.int64) @ other_raw.astype(np.int64).T) % 2).astype(np.uint8)
+    gram = gf2._matmul_transpose(given_l, other_raw)
     gram_inv = gf2.solve_square(gram, np.eye(k, dtype=np.uint8))
-    return ((gram_inv.T.astype(np.int64) @ other_raw.astype(np.int64)) % 2).astype(np.uint8)
+    return gf2._matmul(np.ascontiguousarray(gram_inv.T), other_raw)
 
 
 @dataclass(frozen=True)
@@ -127,42 +130,71 @@ class CSSCode:
         self._fp: str | None = None
 
         if self._lx is not None:
-            kx, nlx = _shape2(self._lx)
+            _, nlx = _shape2(self._lx)
             if nlx != self.n:
                 raise ValueError(f"Lx width {nlx} does not match code length n={self.n}")
-            if validate:
+        if self._lz is not None:
+            _, nlz = _shape2(self._lz)
+            if nlz != self.n:
+                raise ValueError(f"Lz width {nlz} does not match code length n={self.n}")
+
+        # Fast path when both canonical dual logicals are supplied:
+        # Lx @ Hz^T == 0, Lz @ Hx^T == 0, kx == kz == k, and Lx @ Lz^T == I_k
+        # algebraically implies both Lx and Lz have full quotient rank k.
+        dual_verified = False
+        if validate and require_dual_logicals and self._lx is not None and self._lz is not None:
+            kx, _ = _shape2(self._lx)
+            kz, _ = _shape2(self._lz)
+            if not _is_zero_mod2_product(self._lx, self._hz):
+                raise ValueError("Supplied Lx does not commute with Hz: Lx @ Hz.T != 0 (mod 2)")
+            if not _is_zero_mod2_product(self._lz, self._hx):
+                raise ValueError("Supplied Lz does not commute with Hx: Lz @ Hx.T != 0 (mod 2)")
+            expected_k = self.k
+            if (
+                kx == expected_k
+                and kz == expected_k
+                and _is_identity_mod2_product(self._lx, self._lz)
+            ):
+                dual_verified = True
+
+        if not dual_verified:
+            if self._lx is not None and validate:
+                kx, _ = _shape2(self._lx)
                 if not _is_zero_mod2_product(self._lx, self._hz):
                     raise ValueError("Supplied Lx does not commute with Hz: Lx @ Hz.T != 0 (mod 2)")
                 expected_k = self.k
-                if kx != expected_k or _quotient_rank(self._lx, self._hx) != expected_k:
+                if (
+                    kx != expected_k
+                    or _quotient_rank(self._lx, self._hx, stab_rank=self.rank_x) != expected_k
+                ):
                     raise ValueError(
                         f"Supplied Lx is not a full basis of ker(Hz)/rowspace(Hx) (k={expected_k})"
                     )
-        if self._lz is not None:
-            kz, nlz = _shape2(self._lz)
-            if nlz != self.n:
-                raise ValueError(f"Lz width {nlz} does not match code length n={self.n}")
-            if validate:
+            if self._lz is not None and validate:
+                kz, _ = _shape2(self._lz)
                 if not _is_zero_mod2_product(self._lz, self._hx):
                     raise ValueError("Supplied Lz does not commute with Hx: Lz @ Hx.T != 0 (mod 2)")
                 expected_k = self.k
-                if kz != expected_k or _quotient_rank(self._lz, self._hz) != expected_k:
+                if (
+                    kz != expected_k
+                    or _quotient_rank(self._lz, self._hz, stab_rank=self.rank_z) != expected_k
+                ):
                     raise ValueError(
                         f"Supplied Lz is not a full basis of ker(Hx)/rowspace(Hz) (k={expected_k})"
                     )
-        if self._lx is not None and self._lz is not None:
-            kx, _ = _shape2(self._lx)
-            kz, _ = _shape2(self._lz)
-            if kx != kz:
-                raise ValueError(f"Lx and Lz row counts differ: {kx} != {kz}")
-            if (
-                validate
-                and require_dual_logicals
-                and not _is_identity_mod2_product(self._lx, self._lz)
-            ):
-                raise ValueError(
-                    "Supplied logicals are not canonical dual pairs: Lx @ Lz.T != I_k (mod 2)"
-                )
+            if self._lx is not None and self._lz is not None:
+                kx, _ = _shape2(self._lx)
+                kz, _ = _shape2(self._lz)
+                if kx != kz:
+                    raise ValueError(f"Lx and Lz row counts differ: {kx} != {kz}")
+                if (
+                    validate
+                    and require_dual_logicals
+                    and not _is_identity_mod2_product(self._lx, self._lz)
+                ):
+                    raise ValueError(
+                        "Supplied logicals are not canonical dual pairs: Lx @ Lz.T != I_k (mod 2)"
+                    )
 
         self.name: str = name or f"css_{self.n}"
         self.metadata: dict[str, Any] = dict(metadata) if metadata else {}
