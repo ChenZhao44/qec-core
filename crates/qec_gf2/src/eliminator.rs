@@ -45,6 +45,8 @@ pub struct ColumnEliminator {
     position: Vec<usize>,
     row_at: Vec<usize>,
     /// Pivot `i`'s row operation mask, `stride` words each.
+    /// Invariant: for `masks`, `upper`, `column`, `target`, and `scratch`, every bit at
+    /// position `>= rows` (including words `words_for(rows)..stride`) is always zero.
     masks: Vec<Word>,
     /// Forward reduction: pivot `i`'s reduced column, set at `i` and below.
     upper: Vec<Word>,
@@ -212,8 +214,9 @@ impl ColumnEliminator {
     ///
     /// Panics if any index in `rows` is `>= self.rows()`.
     pub fn set_target(&mut self, rows: &[u32]) {
+        let used = bits::words_for(self.rows);
         let mut target = std::mem::take(&mut self.target);
-        target.fill(0);
+        target[..used].fill(0);
         for &row in rows {
             let r = row as usize;
             assert!(
@@ -238,16 +241,23 @@ impl ColumnEliminator {
             "target row index {row} out of range for {} rows",
             self.rows
         );
+        let used = bits::words_for(self.rows);
         let mut unit = std::mem::take(&mut self.scratch);
-        unit.fill(0);
+        unit[..used].fill(0);
         bits::set(&mut unit, self.position[row]);
         self.apply(&mut unit);
-        bits::xor_assign(&mut self.target, &unit);
+        bits::xor_assign(&mut self.target[..used], &unit[..used]);
         self.scratch = unit;
     }
 
     /// Whether the target lies in the span of the pivots.
     pub fn target_in_span(&self) -> bool {
+        debug_assert!(
+            self.target[bits::words_for(self.rows)..]
+                .iter()
+                .all(|&w| w == 0),
+            "target has nonzero words past active rows"
+        );
         !bits::any_in(&self.target, self.rank, self.rows)
     }
 
@@ -289,28 +299,62 @@ impl ColumnEliminator {
         self.row_at.swap(a, b);
         self.position[row_a] = b;
         self.position[row_b] = a;
-        bits::swap(column, a, b);
-        bits::swap(&mut self.target, a, b);
-        for mask in self.masks.chunks_exact_mut(self.stride) {
-            bits::swap(mask, a, b);
+        let wa = a / bits::WORD_BITS;
+        let ba = a % bits::WORD_BITS;
+        let wb = b / bits::WORD_BITS;
+        let bb = b % bits::WORD_BITS;
+        if wa == wb {
+            let xor_mask = (1u64 << ba) | (1u64 << bb);
+            let swap_word = |w: &mut Word| {
+                if ((*w >> ba) ^ (*w >> bb)) & 1 != 0 {
+                    *w ^= xor_mask;
+                }
+            };
+            swap_word(&mut column[wa]);
+            swap_word(&mut self.target[wa]);
+            for mask in self.masks.chunks_exact_mut(self.stride) {
+                swap_word(&mut mask[wa]);
+            }
+        } else {
+            let ma = 1u64 << ba;
+            let mb = 1u64 << bb;
+            let swap_pair = |words: &mut [Word]| {
+                if ((words[wa] >> ba) ^ (words[wb] >> bb)) & 1 != 0 {
+                    words[wa] ^= ma;
+                    words[wb] ^= mb;
+                }
+            };
+            swap_pair(column);
+            swap_pair(&mut self.target);
+            for mask in self.masks.chunks_exact_mut(self.stride) {
+                swap_pair(mask);
+            }
         }
     }
 
     /// Records the reduced `column`, set at position `rank`, as the next pivot.
     fn record(&mut self, column: &[Word]) {
         let r = self.rank;
+        let used = bits::words_for(self.rows);
         let start = self.masks.len();
         self.masks.extend_from_slice(&column[..self.stride]);
         let mask = &mut self.masks[start..];
         bits::unset(mask, r);
         if self.reduction == Reduction::Forward {
             clear_below(mask, r);
-            let start = self.upper.len();
+            let upper_start = self.upper.len();
             self.upper.extend_from_slice(&column[..self.stride]);
-            clear_from(&mut self.upper[start..], r + 1);
+            clear_from(&mut self.upper[upper_start..], r + 1);
         }
         if bits::get(&self.target, r) {
-            bits::xor_assign(&mut self.target, &self.masks[start..]);
+            let first = match self.reduction {
+                Reduction::Forward => (r + 1) / bits::WORD_BITS,
+                Reduction::Full => 0,
+            };
+            bits::xor_assign(
+                &mut self.target[first..used],
+                &self.masks[start + first..start + used],
+            );
         }
         self.rank += 1;
     }

@@ -379,14 +379,11 @@ fn gf2_in_rowspace(
     vecs: PyReadonlyArray2<'_, u8>,
 ) -> PyResult<Vec<bool>> {
     let r = bitmat_from_py(&rref_rows);
-    let v = bitmat_from_py(&vecs);
+    let mut v = bitmat_from_py(&vecs);
     check_rref_args(&r, &pivots, &v)?;
     Ok(py.detach(|| {
         (0..v.nrows())
-            .map(|i| {
-                let mut row = v.row(i).to_vec();
-                reduce_in_place(&mut row, &r, &pivots)
-            })
+            .map(|i| reduce_in_place(v.row_mut(i), &r, &pivots))
             .collect()
     }))
 }

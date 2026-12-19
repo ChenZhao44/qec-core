@@ -250,3 +250,81 @@ fn push_column_out_of_range_panics() {
     let mut elim = ColumnEliminator::new(3, Reduction::Forward);
     elim.push_column(&[3]);
 }
+
+#[test]
+fn eliminator_exact_word_boundary_rows_and_target_flips() {
+    let mut rng = Rng::new(777);
+    for rows in [64usize, 128] {
+        let cols = rows + 20;
+        let h = random_column_weight(&mut rng, rows, cols, 4);
+        let order = rng.permutation(cols);
+        let truth: Vec<u8> = (0..cols).map(|_| u8::from(rng.chance(1, 5))).collect();
+        let y = multiply(&h, &truth);
+        let y_rows: Vec<u32> = y
+            .iter()
+            .enumerate()
+            .filter_map(|(r, &v)| (v == 1).then_some(r as u32))
+            .collect();
+        for reduction in [Reduction::Forward, Reduction::Full] {
+            let mut elim = ColumnEliminator::new(rows, reduction);
+            elim.set_target(&y_rows);
+            let mut pivots = Vec::new();
+            for &c in &order {
+                if let Pushed::Pivot(_) = elim.push_column(&column_rows(&h, c)) {
+                    pivots.push(c);
+                }
+            }
+            assert!(elim.target_in_span());
+            let mut coeff = BitVec::zeros(0);
+            elim.solve_target(&mut coeff);
+            let mut x = vec![0u8; cols];
+            for p in coeff.iter_ones() {
+                x[pivots[p]] = 1;
+            }
+            assert_eq!(multiply(&h, &x), y);
+
+            // Also verify incremental target row flipping after full rank / growth.
+            elim.set_target(&[]);
+            for &r in &y_rows {
+                elim.flip_target_row(r as usize);
+            }
+            assert!(elim.target_in_span());
+            let mut coeff2 = BitVec::zeros(0);
+            elim.solve_target(&mut coeff2);
+            assert_eq!(coeff2, coeff);
+        }
+    }
+}
+
+#[test]
+fn set_target_and_flip_before_same_stride_grow_rows_keep_new_rows_zero() {
+    for reduction in [Reduction::Forward, Reduction::Full] {
+        // Start at 130 rows (stride = 3), reset to 65 rows (stride = 2), then grow
+        // within the same stride to 80 rows to verify words past active rows stay zero.
+        let mut elim = ColumnEliminator::new(130, reduction);
+        elim.push_column(&[0, 129]);
+        elim.set_target(&[0, 129]);
+        elim.reset(65);
+        assert_eq!(elim.rows(), 65);
+        elim.set_target(&[0, 64]);
+        elim.flip_target_row(1);
+        assert_eq!(elim.push_column(&[0, 1]), Pushed::Pivot(0));
+        assert_eq!(elim.push_column(&[64]), Pushed::Pivot(1));
+        assert!(elim.target_in_span());
+
+        // Same-stride growth (65 -> 80, stride still >= 2): new rows must remain zero.
+        elim.grow_rows(80);
+        assert!(elim.target_in_span());
+        let mut coeff = BitVec::zeros(0);
+        elim.solve_target(&mut coeff);
+        assert_eq!(coeff.iter_ones().collect::<Vec<_>>(), vec![0, 1]);
+
+        // Flipping a newly grown row moves the target out of span until a column covers it.
+        elim.flip_target_row(79);
+        assert!(!elim.target_in_span());
+        assert_eq!(elim.push_column(&[79]), Pushed::Pivot(2));
+        assert!(elim.target_in_span());
+        elim.solve_target(&mut coeff);
+        assert_eq!(coeff.iter_ones().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+}
