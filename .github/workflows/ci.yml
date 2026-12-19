@@ -24,10 +24,10 @@ jobs:
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all --check
-      - name: Clippy (qec-gf2)
-        run: cargo clippy -p qec-gf2 --all-targets -- -D warnings
-      - name: Unit & integration tests (qec-gf2)
-        run: cargo test -p qec-gf2 --release
+      - name: Clippy (qec-gf2, qec-graph)
+        run: cargo clippy -p qec-gf2 -p qec-graph --all-targets -- -D warnings
+      - name: Unit & integration tests (qec-gf2, qec-graph)
+        run: cargo test -p qec-gf2 -p qec-graph --release
 
   rust-msrv:
     name: Rust MSRV (1.87)
@@ -36,8 +36,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.87
-      - name: Check qec-gf2 compiles on MSRV 1.87
-        run: cargo check -p qec-gf2 --all-targets
+      - name: Check qec-gf2 and qec-graph compile on MSRV 1.87
+        run: cargo check -p qec-gf2 -p qec-graph --all-targets
 
   python:
     name: Python (${{ matrix.os }}, py${{ matrix.python }})
@@ -72,7 +72,7 @@ jobs:
           uv run --no-sync ruff format --check python tests
           uv run --no-sync pyright
       - name: Pytest
-        run: uv run --no-sync pytest -q
+        run: uv run --no-sync pytest -W error -q
 
   abi3-wheel:
     name: Wheel abi3 (build py3.14 -> test py3.10 + numpy 1.24)
@@ -92,9 +92,9 @@ jobs:
         run: |
           uv venv --python 3.10 .venv-py310
           uv pip install --python .venv-py310 dist/*.whl "numpy==1.24.4" "scipy==1.10.1" "pytest>=8.0" "hypothesis>=6.100"
-          uv run --no-project --python .venv-py310 pytest -q
+          uv run --no-project --python .venv-py310 pytest -W error -q
       - name: Test building and running from sdist
         run: |
           uv venv --python 3.12 .venv-sdist
           uv pip install --python .venv-sdist dist/*.tar.gz "scipy>=1.10" "pytest>=8.0" "hypothesis>=6.100"
-          uv run --no-project --python .venv-sdist pytest -q
+          uv run --no-project --python .venv-sdist pytest -W error -q

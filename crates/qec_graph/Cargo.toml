@@ -1,0 +1,16 @@
+[package]
+name = "qec-graph"
+description = "Tanner graphs, sparse/quasi-cyclic parity-check topologies, and graph queries for QEC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "qec_graph"
+path = "src/lib.rs"
+
+[dependencies]
+qec-gf2 = { workspace = true }
