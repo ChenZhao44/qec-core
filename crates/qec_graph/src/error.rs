@@ -58,6 +58,7 @@ impl From<Gf2Error> for GraphError {
         match err {
             Gf2Error::Shape(msg) => Self::Shape(msg),
             Gf2Error::Index(msg) => Self::Index(msg),
+            Gf2Error::Memory(msg) => Self::Memory(msg),
             Gf2Error::Value(msg) | Gf2Error::Singular(msg) => Self::Value(msg),
             other => Self::Value(other.to_string()),
         }

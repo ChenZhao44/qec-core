@@ -221,10 +221,8 @@ class CSSCode:
         if self._lx is not None and self._lz is not None:
             return
         if self._lx is None and self._lz is None:
-            lx_d, lz_d = gf2.css_logicals(self._hx, self._hz)
-            self._lx = gf2.as_binary_csr(lx_d)
-            self._lz = gf2.as_binary_csr(lz_d)
-            self._k = int(lx_d.shape[0])
+            self._lx, self._lz = gf2.css_logicals_csr(self._hx, self._hz)
+            self._k = _shape2(self._lx)[0]
         elif self._lx is not None:
             lz_d = _dual_partner(
                 np.ascontiguousarray(self._lx.toarray(), dtype=np.uint8),

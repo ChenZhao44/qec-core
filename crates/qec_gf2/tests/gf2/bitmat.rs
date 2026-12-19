@@ -239,11 +239,23 @@ fn random_css_logicals_and_logical_basis_across_word_boundaries() {
                 BitMat::identity(k_expected)
             );
 
-            // Verify independence modulo stabilizers: rank([hx; lx]) == rank(hx) + k.
+            // Verify independence modulo stabilizers in both sectors.
             let mut hx_lx_bytes = hx.to_dense();
             hx_lx_bytes.extend(lx.to_dense());
             let hx_lx = BitMat::from_dense(hx.nrows() + lx.nrows(), n, &hx_lx_bytes);
             assert_eq!(hx_lx.rank(), hx.rank() + k_expected);
+            let mut hz_lz_bytes = hz.to_dense();
+            hz_lz_bytes.extend(lz.to_dense());
+            let hz_lz = BitMat::from_dense(hz.nrows() + lz.nrows(), n, &hz_lz_bytes);
+            assert_eq!(hz_lz.rank(), hz.rank() + k_expected);
+
+            // Dual-complement invariant: Lz has zero support on the pivot columns of Hz.
+            let (_, pz) = hz.rref();
+            for r in 0..k_expected {
+                for &p in &pz {
+                    assert!(!lz.get(r, p));
+                }
+            }
 
             // Also verify logical_basis on both sectors.
             let lb_x = BitMat::logical_basis(&hz, &hx).unwrap();
@@ -339,4 +351,125 @@ fn reduce_in_place_rejects_trailing_bits() {
     let (r, p) = h.rref();
     let mut bad = vec![1u64 << 7];
     reduce_in_place(&mut bad, &r, &p);
+}
+
+#[test]
+fn bitmat_csr_round_trip_and_errors() {
+    let mut rng = Rng::new(314);
+    for &(rows, cols) in &[(0, 0), (0, 7), (5, 0), (1, 1), (10, 64), (17, 130)] {
+        let dense = random_dense(&mut rng, rows, cols, 1, 4);
+        let flat: Vec<u8> = dense.iter().flatten().copied().collect();
+        let bm = BitMat::from_dense(rows, cols, &flat);
+        let (indptr, indices) = bm.to_csr_parts();
+        assert_eq!(indptr.len(), rows + 1);
+        assert_eq!(indptr[0], 0);
+        assert_eq!(indptr[rows], indices.len());
+        for r in 0..rows {
+            assert!(indices[indptr[r]..indptr[r + 1]]
+                .windows(2)
+                .all(|w| w[0] < w[1]));
+        }
+        let rebuilt = BitMat::try_from_csr(rows, cols, &indptr, &indices).unwrap();
+        assert_eq!(rebuilt, bm);
+    }
+
+    // Duplicate column entries cancel mod 2 and unsorted entries are accepted.
+    let dup = BitMat::try_from_csr(2, 5, &[0, 4, 6], &[3, 1, 3, 0, 4, 4]).unwrap();
+    assert_eq!(dup.to_dense(), vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+    // Validation errors.
+    assert!(matches!(
+        BitMat::try_from_csr(2, 3, &[0, 1], &[0]),
+        Err(Gf2Error::Shape(_))
+    ));
+    assert!(matches!(
+        BitMat::try_from_csr(2, 3, &[1, 1, 1], &[0]),
+        Err(Gf2Error::Shape(_))
+    ));
+    assert!(matches!(
+        BitMat::try_from_csr(2, 3, &[0, 2, 1], &[0]),
+        Err(Gf2Error::Shape(_))
+    ));
+    assert!(matches!(
+        BitMat::try_from_csr(1, 3, &[0, 1], &[3]),
+        Err(Gf2Error::Index(_))
+    ));
+    for &ncols in &[0usize, 1, 64, 65, 128] {
+        assert!(matches!(
+            BitMat::try_from_csr(usize::MAX, ncols, &[], &[]),
+            Err(Gf2Error::Shape(_))
+        ));
+    }
+
+    // Unreasonably huge ncols/inputs return Gf2Error::Memory cleanly instead of aborting/SIGKILL.
+    let huge_n = usize::MAX / 4;
+    let hx_huge = BitMat::try_from_csr(0, huge_n, &[0], &[]).unwrap();
+    let hz_huge = BitMat::try_from_csr(0, huge_n, &[0], &[]).unwrap();
+    assert!(matches!(
+        BitMat::css_logicals(&hx_huge, &hz_huge),
+        Err(Gf2Error::Memory(_))
+    ));
+    let hx_max = BitMat::try_from_csr(0, usize::MAX, &[0], &[]).unwrap();
+    let hz_max = BitMat::try_from_csr(0, usize::MAX, &[0], &[]).unwrap();
+    assert!(matches!(
+        BitMat::css_logicals(&hx_max, &hz_max),
+        Err(Gf2Error::Memory(_))
+    ));
+    // TiB-scale inputs inside macOS overcommit band (e.g. 1 x 2^45 or 2^21 x 2^22).
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(matches!(
+            BitMat::try_zeros(1, 1usize << 45),
+            Err(Gf2Error::Memory(_))
+        ));
+        assert!(matches!(
+            BitMat::try_zeros(1 << 21, 1 << 22),
+            Err(Gf2Error::Memory(_))
+        ));
+    }
+    let zero_indptr = vec![0usize; (1 << 21) + 1];
+    assert!(matches!(
+        BitMat::css_logicals_from_csr(
+            1 << 21,
+            1 << 22,
+            &zero_indptr,
+            &[],
+            1 << 21,
+            &zero_indptr,
+            &[],
+        ),
+        Err(Gf2Error::Memory(_))
+    ));
+}
+
+#[test]
+fn css_logicals_one_sided_and_orthogonality_word_parity() {
+    // mx = 0, full-rank and partial-rank Hz.
+    let hz_full = BitMat::identity(4);
+    let (lx0, lz0) = BitMat::css_logicals(&BitMat::zeros(0, 4), &hz_full).unwrap();
+    assert_eq!((lx0.nrows(), lz0.nrows()), (0, 0));
+
+    let hz_part = steane();
+    let (lx1, lz1) = BitMat::css_logicals(&BitMat::zeros(0, 7), &hz_part).unwrap();
+    assert_eq!((lx1.nrows(), lz1.nrows()), (4, 4));
+    assert!(lx1.is_orthogonal(&hz_part).unwrap());
+    assert_eq!(lx1.matmul_transpose(&lz1).unwrap(), BitMat::identity(4));
+
+    // mz = 0, partial-rank Hx.
+    let (lx2, lz2) = BitMat::css_logicals(&hz_part, &BitMat::zeros(0, 7)).unwrap();
+    assert_eq!((lx2.nrows(), lz2.nrows()), (4, 4));
+    assert!(lz2.is_orthogonal(&hz_part).unwrap());
+    assert_eq!(lx2.matmul_transpose(&lz2).unwrap(), BitMat::identity(4));
+
+    // Multi-word overlap parity (2 bits across 2 words -> orthogonal; 3 bits -> not).
+    let mut a = BitMat::zeros(2, 130);
+    let mut b = BitMat::zeros(2, 130);
+    a.set(1, 5);
+    a.set(1, 70);
+    b.set(1, 5);
+    b.set(1, 70);
+    assert!(a.is_orthogonal(&b).unwrap());
+    a.set(1, 129);
+    b.set(1, 129);
+    assert!(!a.is_orthogonal(&b).unwrap());
 }
