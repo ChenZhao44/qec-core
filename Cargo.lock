@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "qec-core-py"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "numpy",
  "pyo3",
@@ -187,11 +187,11 @@ dependencies = [
 
 [[package]]
 name = "qec-gf2"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "qec-graph"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "qec-gf2",
 ]
