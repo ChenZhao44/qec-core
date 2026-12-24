@@ -724,7 +724,9 @@ class CSSAlgebra:
         Automatic search maximizes lift then joint monomiality over the
         centralizer for transitive terms, or commuting cyclic translations for
         disconnected terms, plus Rust candidates for groups of order <= 4096.
-        The identity gives a lift of one if no larger lift is found.
+        If no larger lift is found, the identity gives a lift of one. Rust's
+        256 MiB base-matrix cap applies even to this fallback and exceeding
+        it raises MemoryError.
         """
         if not isinstance(cosets, str) or cosets.lower() not in ("left", "right"):
             raise ValueError("cosets must be 'left' or 'right'")
@@ -739,7 +741,8 @@ class CSSAlgebra:
                 check_perm=gather(lx.check_perm, self._x_check_order), variable_perm=variables
             ),
             lz._replace(
-                check_perm=gather(lz.check_perm, self._z_check_order), variable_perm=variables
+                check_perm=gather(lz.check_perm, self._z_check_order),
+                variable_perm=variables.copy(),
             ),
         )
 
@@ -1109,8 +1112,8 @@ def materialize_finite_group(
     return FiniteGroup.from_mul_table(table), stabilizer, indices
 
 
-def _centralizer(perms: list[Perm], n: int) -> Iterator[Perm]:
-    """Enumerate nonidentity candidates by increasing image of zero."""
+def _schreier_tree(perms: list[Perm]) -> list[tuple[int, Perm, int]]:
+    """BFS edges spanning the orbit of zero under the surviving terms."""
     points = [0]
     seen = {0}
     tree = []
@@ -1122,7 +1125,12 @@ def _centralizer(perms: list[Perm], n: int) -> Iterator[Perm]:
                 points.append(v)
                 tree.append((u, p, v))
 
-    if len(points) != n:
+    return tree
+
+
+def _centralizer(perms: list[Perm], n: int, tree: list[tuple[int, Perm, int]]) -> Iterator[Perm]:
+    """Enumerate nonidentity candidates by increasing image of zero."""
+    if len(tree) != n - 1:
         # A single root does not determine a map on disconnected orbits.
         # Try translations, including ones exchanging these orbits.
         x = np.arange(n, dtype=np.intp)
@@ -1229,16 +1237,40 @@ class _OrbitLift(NamedTuple):
 def _canonical_lifts(alg: CSSAlgebra, generator: Any, cosets: str) -> tuple[CyclicLift, CyclicLift]:
     best: tuple[CyclicLift, CyclicLift] | None = None
     score = (0, False)
+    searched_regular_abelian = False
     action = alg.action
     if isinstance(action, FiniteGroupAction) and (
-        isinstance(generator, (int, np.integer))
+        isinstance(generator, (int, np.integer, np.bool_))
         or (generator is None and action.group.order <= _MAX_TABLE_ORDER)
     ):
         hx, hz = alg.hx.to_group_algebra(), alg.hz.to_group_algebra()
 
+        stacked: GroupAlgebraParityCheck | None = None
+
         def rust(g: int) -> tuple[CyclicLift, CyclicLift]:
-            x = hx.to_cyclic(g, cosets=cosets)
-            return x, hz.to_cyclic_with_variable_generators(x.variable_generators, x.cosets)
+            nonlocal stacked
+            try:
+                x = hx.to_cyclic(g, cosets=cosets)
+                return x, hz.to_cyclic_with_variable_generators(x.variable_generators, x.cosets)
+            except ValueError:
+                # Z can link disconnected X components that need different
+                # conjugates of g. Propagate over both sectors in that case.
+                if stacked is None:
+                    offset = alg.hx.block_shape[0]
+                    stacked = GroupAlgebraParityCheck(
+                        action.group,
+                        (offset + alg.hz.block_shape[0], alg.n_col_blocks),
+                        [
+                            *alg.hx.blocks,
+                            *((b.row + offset, b.col, b.side, b.elems) for b in alg.hz.blocks),
+                        ],
+                        stabilizer=action.stabilizer,
+                    )
+                labels = stacked.to_cyclic(g, cosets=cosets).variable_generators
+                return (
+                    hx.to_cyclic_with_variable_generators(labels, cosets),
+                    hz.to_cyclic_with_variable_generators(labels, cosets),
+                )
 
         if generator is not None:
             return rust(action._element(generator))
@@ -1252,13 +1284,14 @@ def _canonical_lifts(alg: CSSAlgebra, generator: Any, cosets: str) -> tuple[Cycl
                 break
             try:
                 x, z = rust(-neg_g)
-            except ValueError:
-                continue  # Incompatible labels or nonuniform orbits.
+            except (ValueError, MemoryError):
+                continue  # Incompatible labels, nonuniform orbits or oversized base.
             candidate = (x.check.lift, x.monomial and z.monomial)
             if (*candidate, neg_g) > (*score, -best_g):
                 score, best_g, best = candidate, -neg_g, (x, z)
         if best is not None and score == (alg.degree, True):
             return best
+        searched_regular_abelian = action.is_regular and group.is_abelian
 
     perms = list({p.tobytes(): p for h in (alg.hx, alg.hz) for p in h._perms}.values())
     if generator is not None:
@@ -1267,8 +1300,13 @@ def _canonical_lifts(alg: CSSAlgebra, generator: Any, cosets: str) -> tuple[Cycl
             raise ValueError("generator must commute with every X and Z term")
         return _OrbitLift.build(alg, *_orbit_order(tau)).expand(alg, cosets)
 
+    tree = _schreier_tree(perms)
+    # Transitive terms generate the entire regular group. In the abelian
+    # case its centralizer is exactly the group already searched above.
+    skip = searched_regular_abelian and len(tree) == alg.degree - 1
+    candidates = () if skip else _centralizer(perms, alg.degree, tree)
     winner = None
-    for tau in _centralizer(perms, alg.degree):
+    for tau in candidates:
         length, order = _orbit_order(tau)
         if (length, True) <= score:
             continue
