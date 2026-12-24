@@ -542,3 +542,43 @@ def test_coset_space_option_b_kasai_analog_and_pickle() -> None:
         assert type(restored_sub) is _SubGA
         assert restored_sub == sub
         assert restored_sub.stabilizer == h
+
+
+@pytest.mark.parametrize("n,cyclic", [(3, 1), (6, 1), (3, 3)])
+def test_from_permutations_dihedral_product(n, cyclic):
+    i = np.arange(n * cyclic)
+    rotation = i // n * n + (i + 1) % n
+    reflection = i // n * n + (-i) % n
+    translation = (i + n) % len(i)
+    group = FiniteGroup.from_permutations([rotation, reflection, translation])
+    assert group.order == 2 * n * cyclic
+    assert not group.is_abelian
+    np.testing.assert_array_equal(group.to_mul_table()[0], np.arange(group.order))
+
+
+def test_from_permutations_validation():
+    assert FiniteGroup.from_permutations([], degree=5).order == 1
+    for perms in (
+        [],
+        [[]],
+        [[0, 0]],
+        [[1, 0], [0]],
+        [[True, 0]],
+        [[-1, 0]],
+        [np.array([0.0, 1.0])],
+        [np.array([[0, 1]])],
+        [np.array([False, True])],
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            FiniteGroup.from_permutations(perms)
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises((TypeError, ValueError)):
+            FiniteGroup.from_permutations([], degree=bad)  # pyright: ignore[reportArgumentType]
+        with pytest.raises((TypeError, ValueError)):
+            FiniteGroup.from_permutations([[0]], max_order=bad)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(MemoryError):
+        FiniteGroup.from_permutations([[1, 2, 0]], max_order=2)
+    with pytest.raises(MemoryError, match="4096"):
+        FiniteGroup.from_permutations(
+            [np.roll(np.arange(7), 1), [1, 0, 2, 3, 4, 5, 6]], max_order=9999
+        )

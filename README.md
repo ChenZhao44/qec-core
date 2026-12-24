@@ -35,6 +35,18 @@ Core GF(2) linear algebra and foundational primitives for quantum error correcti
 | `bivariate_bicycle(l, m, a, b)` | `S[i, (i + 1) % n] = 1` | Monomial `x^p y^q` equals `L((-p, -q))` over `FiniteGroup.abelian([l, m])` (row-major `p * m + q`). |
 | `CyclicLift` (`cosets="left"` / `"right"`) | Gather (`H_lifted = H[np.ix_(check_perm, variable_perm)]`) | `"left"` orders cosets `t * u^k`; `"right"` orders `w^k * t`. `syndrome_lifted = syndrome[check_perm]`; `e_orig[variable_perm] = e_lifted`. |
 
+`CSSAlgebra.to_cyclic()` returns X and Z lifts sharing a variable gather into
+`alg.matrices()`. Pass a finite-group element for Rust label propagation or a
+commuting permutation with equal-length cycles. Automatic search checks the
+centralizer for transitive terms, cyclic translations for disconnected terms,
+and Rust labels for finite groups of order at most 4096.
+
+`FiniteGroup.from_permutations(perms)` builds a bounded table group.
+`materialize_finite_group(action, generators)` also returns the stabilizer of
+zero and a lookup keyed by `np.intp` permutation bytes. Transitive actions
+retain their point order on cosets. Above the order limit the helper returns
+`None` and the constructor raises `MemoryError`.
+
 ## Development
 
 ```sh

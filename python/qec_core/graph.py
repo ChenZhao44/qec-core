@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple, SupportsIndex, TypeVar, cast
 
 import numpy as np
@@ -10,6 +11,7 @@ import scipy.sparse as sp
 from numpy.typing import NDArray
 
 from . import _core, gf2
+from ._permutation import _MAX_TABLE_ORDER, _permutation_table
 
 __all__ = [
     "CyclicLift",
@@ -186,6 +188,11 @@ class CyclicParityCheck(_core.CyclicParityCheck):
             obj.__init__(raw.blocks, raw.lift)
         return obj
 
+    @property
+    def block_shape(self) -> tuple[int, int]:
+        """Dimensions of the base matrix before cyclic expansion."""
+        return self.num_checks // self.lift, self.num_variables // self.lift
+
     @classmethod
     def from_matrix(cls: type[_C], h: Any, *, lift: SupportsIndex) -> _C:
         """Import a dense or sparse binary matrix, verifying block-circulant structure."""
@@ -292,6 +299,26 @@ class FiniteGroup(_core.FiniteGroup):
         if cls.__init__ is not FiniteGroup.__init__:
             obj.__init__()
         return obj
+
+    @classmethod
+    def from_permutations(
+        cls: type[_F],
+        perms: Iterable[Sequence[int] | NDArray[Any]],
+        *,
+        degree: int | None = None,
+        max_order: int = 4096,
+    ) -> _F:
+        """Generate a table group under composition p[q], bounded by min(max_order, 4096).
+
+        Elements are ordered by the image of zero, identity first, then BFS
+        discovery order. Supply a positive degree for an empty generating set.
+        """
+        result = _permutation_table(perms, degree, max_order)
+        if result is None:
+            raise MemoryError(
+                f"group order exceeds MAX_TABLE_ORDER bound {min(max_order, _MAX_TABLE_ORDER)}"
+            )
+        return cls.from_mul_table(result[0])
 
     @classmethod
     def from_mul_table(cls: type[_F], mul_table: Any) -> _F:

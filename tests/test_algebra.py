@@ -27,6 +27,7 @@ from qec_core import (
     check_action,
     io,
     is_block_system,
+    materialize_finite_group,
 )
 
 
@@ -226,6 +227,16 @@ KASAI = {
             96,
             [(5, 41), (85, 77), (73, 66), (1, 0), (1, 72), (37, 9)],
             [(61, 15), (1, 24), (89, 62), (25, 22), (85, 93), (25, 78)],
+        ),
+        (
+            192,
+            [(77, 131), (145, 68), (133, 33), (37, 57), (37, 57), (49, 60)],
+            [(169, 138), (157, 135), (125, 143), (145, 148), (121, 78), (121, 126)],
+        ),
+        (
+            384,
+            [(337, 212), (257, 288), (37, 105), (229, 249), (145, 132), (157, 39)],
+            [(37, 201), (1, 96), (181, 13), (5, 33), (277, 261), (361, 282)],
         ),
         (
             768,
@@ -444,7 +455,7 @@ def test_bad_inputs():
 
 
 def kasai(p: int) -> CSSAlgebra:
-    # qec-codes KasaiCode.p96_d12 and .p768_d48. Their X maps act on rows.
+    # qec-codes KasaiCode.p96_d12, p192_d16, p384_d22 and p768_d48. Their X maps act on rows.
     f, g = KASAI[p]
     a = AffineAction(p)
     x = ActionParityCheck(
@@ -869,3 +880,248 @@ def test_strict_partition_and_basis_inputs():
             Quotient("bad", "user", bad, 2)  # pyright: ignore[reportArgumentType]
     with pytest.raises(TypeError):
         interleaved().term_edges(None)  # pyright: ignore[reportArgumentType]
+
+
+def assert_cyclic(alg: CSSAlgebra, length: int, generator=None, cosets="left"):
+    x, z = alg.to_cyclic(generator, cosets=cosets)
+    assert_array_equal(x.variable_perm, z.variable_perm)
+    assert not np.shares_memory(x.variable_perm, z.variable_perm)
+    assert_array_equal(np.sort(x.variable_perm), np.arange(alg.n))
+    for lift, matrix in zip((x, z), alg.matrices(), strict=True):
+        assert lift.cosets == cosets.lower()
+        assert lift.check.lift == length
+        assert_array_equal(np.sort(lift.check_perm), np.arange(lift.check.num_checks))
+        assert_array_equal(
+            lift.check.to_dense(), matrix.toarray()[np.ix_(lift.check_perm, lift.variable_perm)]
+        )
+    return x, z
+
+
+@pytest.mark.parametrize("p,length", [(96, 32), (192, 64), (384, 128), (768, 16)])
+def test_kasai_cyclic(p, length):
+    for lift in assert_cyclic(kasai(p), length):
+        assert lift.monomial is True
+        assert lift.check.block_shape == ((144, 576) if p == 768 else (9, 36))
+
+
+@pytest.mark.parametrize("p", KASAI)
+def test_materialize_kasai(p):
+    alg = kasai(p)
+    result = materialize_finite_group(alg.action, (e for maps in KASAI[p] for e in maps))
+    if p == 768:
+        assert result is None
+        return
+    assert result is not None
+    group, stabilizer, indices = result
+    assert group.order == 2 * p
+    assert stabilizer == (0, 1)
+    for h in (alg.hx, alg.hz):
+        blocks = [
+            (b.row, b.col, b.side, [indices[alg.action.perm(e).tobytes()] for e in b.elems])
+            for b in h.blocks
+        ]
+        matrix = GroupAlgebraParityCheck(group, (3, 12), blocks, stabilizer=stabilizer)
+        assert_array_equal(matrix.to_scipy_csr().toarray(), h.to_dense())
+
+
+def test_materialize_composition_and_bounds():
+    a = PermutationAction(3)
+    gens = [(1, 2, 0), (0, 2, 1)]
+    assert materialize_finite_group(a, gens, max_order=5) is None
+    result = materialize_finite_group(a, gens, max_order=6)
+    assert result is not None
+    group, stabilizer, indices = result
+    assert group == FiniteGroup.from_permutations(iter(gens))
+    assert stabilizer == (0, 1)
+    assert indices[a.perm(a.identity()).tobytes()] == 0
+    for left, i in indices.items():
+        p = np.frombuffer(left, dtype=np.intp)
+        for right, j in indices.items():
+            q = np.frombuffer(right, dtype=np.intp)
+            assert group.mul(i, j) == indices[p[q].tobytes()]
+
+
+def test_cyclic_interleaved_and_gross():
+    assert_cyclic(interleaved(), 12)
+    group = FiniteGroup.abelian([12, 6])
+    a = [group.inv(i) for i in (18, 1, 2)]
+    b = [group.inv(i) for i in (3, 6, 12)]
+    alg = CSSAlgebra.from_group_algebra(*GroupAlgebraParityCheck.two_block(group, a, b))
+    for g in (None, np.int64(7)):
+        x, z = assert_cyclic(alg, 12, g)
+        assert x.monomial and z.monomial
+        assert x.variable_generators == z.variable_generators == [7, 7]
+    # The same tie on lift length must be resolved without Rust labels.
+    lowered = CSSAlgebra(alg.hx.lower(), alg.hz.lower())
+    assert all(lift.monomial for lift in assert_cyclic(lowered, 12))
+
+
+@pytest.mark.parametrize("side", ["left", "RIGHT"])
+def test_cyclic_dihedral_shared_conjugates(side):
+    pair = GroupAlgebraParityCheck.two_block(dihedral(6), [6, 7], [6, 11])
+    alg = CSSAlgebra.from_group_algebra(*pair)
+    for g in (1, None):
+        x, z = assert_cyclic(alg, 6, g, side)
+        assert x.variable_generators == z.variable_generators
+        assert set(x.variable_generators) == {1, 5}
+
+
+def test_cyclic_random_code_orders():
+    rng = np.random.default_rng(761)
+    action = FiniteGroupAction.cyclic(11)
+    x = ActionParityCheck(action, (2, 3), [(1, 2, "L", [2]), (0, 1, "R", [3, 5])])
+    z = ActionParityCheck(action, (1, 3), [(0, 0, "L", [4])])
+    alg = CSSAlgebra(
+        x,
+        z,
+        qubit_order=rng.permutation(33),
+        x_check_order=rng.permutation(22),
+        z_check_order=rng.permutation(11),
+    )
+    for g in (None, 2, action.perm(2)):
+        lx, lz = assert_cyclic(alg, 11, g)
+        assert not lx.monomial and lz.monomial
+
+
+class CornucopiaAction:
+    """D3 on a triangle times translations on seven points."""
+
+    degree = 21
+
+    def identity(self):
+        return (1, 0, 0)
+
+    def mul(self, a, b):
+        return (*Triangle().mul(a[:2], b[:2]), (a[2] + b[2]) % 7)
+
+    def inv(self, a):
+        return (*Triangle().inv(a[:2]), -a[2] % 7)
+
+    def perm(self, a):
+        i = np.arange(21, dtype=np.intp)
+        return 7 * ((a[0] * (i // 7) + a[1]) % 3) + (i + a[2]) % 7
+
+
+def test_cyclic_custom_and_trivial():
+    a = CornucopiaAction()
+    x = ActionParityCheck(a, (1, 2), [(0, 0, "L", [(1, 1, 0), (-1, 0, 0)])])
+    z = ActionParityCheck(a, (1, 2), [(0, 1, "L", [(1, 0, 1)])])
+    for g in (None, a.perm((1, 0, 1))):
+        lx, _ = assert_cyclic(CSSAlgebra(x, z), 7, g)
+        assert lx.monomial
+        # Two different permutations agree on one orbit and cancel there.
+        assert lx.check.blocks[2][1] == []
+    h = ActionParityCheck(Triangle(), (1, 1), [(0, 0, "L", [(1, 1), (-1, 0)])])
+    assert_cyclic(CSSAlgebra(h, h), 1)
+
+
+def test_cyclic_validation_and_disconnected():
+    action = PermutationAction(4)
+    x = ActionParityCheck(action, (1, 1), [])
+    z = ActionParityCheck(action, (1, 1), [(0, 0, "L", [(2, 3, 0, 1)])])
+    alg = CSSAlgebra(x, z)
+    assert_cyclic(alg, 4)
+    with pytest.raises(ValueError, match="uniform"):
+        alg.to_cyclic([2, 1, 0, 3])
+    with pytest.raises(ValueError, match="commute"):
+        alg.to_cyclic([1, 2, 0, 3])
+    for g in ([1, 1, 2, 3], [False, 1, 2, 3], [0, 1], [0.0, 1.0, 2.0, 3.0]):
+        with pytest.raises(ValueError):
+            alg.to_cyclic(g)
+    with pytest.raises(ValueError, match="cosets"):
+        alg.to_cyclic(cosets="other")
+    for g in (True, np.bool_(True)):
+        with pytest.raises(TypeError):
+            interleaved().to_cyclic(g)
+
+
+def test_cyclic_pair_partition_cpm():
+    # qec-codes qc_276_98_14, with interleaved variable indices t*12 + b.
+    E = [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 10, 16, 12, 20, 9, 6, 11, 2, 5, 21, 22],
+        [0, 7, 20, 11, 3, 12, 2, 22, 14, 19, 13, 6],
+        [0, 19, 17, 4, 2, 21, 12, 10, 18, 3, 11, 9],
+    ]
+    D = [
+        [0, 11, 18, 6, 13, 1, 0, 11, 18, 6, 13, 1],
+        [0, 12, 7, 22, 19, 10, 7, 10, 12, 19, 0, 22],
+        [0, 5, 6, 1, 4, 11, 1, 0, 4, 5, 11, 6],
+        [0, 8, 22, 21, 12, 20, 12, 22, 0, 20, 21, 8],
+    ]
+    a = AffineAction(23)
+
+    def check(exponents):
+        return ActionParityCheck(
+            a,
+            (4, 12),
+            (
+                (r, c, "L", [(1, shift)])
+                for r, row in enumerate(exponents)
+                for c, shift in enumerate(row)
+            ),
+        )
+
+    order = np.arange(276).reshape(12, 23).T.ravel()
+    alg = CSSAlgebra(check(E), check(D), qubit_order=order)
+    for lift in assert_cyclic(alg, 23):
+        assert lift.monomial
+        assert_array_equal(lift.variable_perm, np.argsort(order))
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_cyclic_nonregular_finite(side):
+    a = FiniteGroupAction(dihedral(3, 8), [0, 3])
+    x = ActionParityCheck(a, (1, 2), [(0, 0, "L", [1, 3, 6])])
+    z = ActionParityCheck(a, (1, 2), [(0, 1, "L", [1, 3, 6])])
+    alg = CSSAlgebra(x, z)
+    for gen in (None, 6):
+        assert_cyclic(alg, 8, gen, side)
+    if side == "left":
+        with pytest.raises(ValueError):
+            alg.to_cyclic(1)
+
+
+@pytest.mark.parametrize("generator", [1, None])
+def test_cyclic_joint_labels_disconnected_x(generator):
+    action = FiniteGroupAction(dihedral(3))
+    group = range(6)
+    x = ActionParityCheck(action, (2, 2), [(0, 0, "L", group), (1, 1, "L", group)])
+    z = ActionParityCheck(action, (1, 2), [(0, 0, "L", [0, 1]), (0, 1, "R", [3, 4])])
+    alg = CSSAlgebra(x, z)
+    lx, lz = assert_cyclic(alg, 3, generator)
+    dz, dx = assert_cyclic(alg.dual(), 3, generator)
+    for lift, dual in ((lx, dx), (lz, dz)):
+        assert lift.variable_generators == dual.variable_generators == [1, 2]
+        assert_array_equal(lift.variable_perm, dual.variable_perm)
+        assert_array_equal(lift.check.to_dense(), dual.check.to_dense())
+
+
+def test_cyclic_oversized_group_candidates():
+    action = FiniteGroupAction(FiniteGroup.abelian([2] * 11))
+    x = ActionParityCheck(action, (3, 4), [(0, 0, "L", [1])])
+    z = ActionParityCheck(action, (3, 4), [(0, 1, "L", [1])])
+    alg = CSSAlgebra(x, z)
+    with pytest.raises(MemoryError):
+        alg.to_cyclic(1)
+    lx, lz = alg.to_cyclic()
+    assert_array_equal(lx.variable_perm, lz.variable_perm)
+    for lift, matrix in zip((lx, lz), alg.matrices(), strict=True):
+        assert lift.check.lift == 1024
+        expected = matrix[lift.check_perm, :][:, lift.variable_perm]
+        assert (lift.check.to_scipy_csr() != expected).nnz == 0
+
+
+def test_cyclic_regular_abelian_skip_requires_transitive_terms(monkeypatch):
+    action = FiniteGroupAction.abelian([2] * 4)
+    x = ActionParityCheck(action, (1, 2), [(0, 0, "L", [1])])
+    z = ActionParityCheck(action, (1, 2), [(0, 1, "L", [2, 4, 8])])
+    # X alone has disconnected orbits. A cyclic translation by two beats
+    # the order-two Rust candidates.
+    assert_cyclic(CSSAlgebra(x, ActionParityCheck(action, (1, 2), [])), 8)
+
+    def unexpected_search(*args, **kwargs):
+        pytest.fail("Rust already searched the full centralizer")
+
+    monkeypatch.setattr("qec_core.algebra._centralizer", unexpected_search)
+    assert_cyclic(CSSAlgebra(x, z), 2)
