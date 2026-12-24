@@ -14,6 +14,7 @@ from .algebra import (
     Quotient,
     check_action,
     is_block_system,
+    materialize_finite_group,
 )
 from .code import CSSCode, Sector, StabilizerCode
 from .dem import DEMProblem, DEMReduction
@@ -53,6 +54,7 @@ __all__ = [
     "graph",
     "io",
     "is_block_system",
+    "materialize_finite_group",
     "symplectic",
     "__version__",
 ]

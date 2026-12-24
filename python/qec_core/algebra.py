@@ -14,7 +14,22 @@ import scipy.sparse as sp
 from numpy.typing import NDArray
 
 from . import _core, gf2
-from .graph import FiniteGroup, GroupAlgebraParityCheck, SparseParityCheck
+from ._permutation import (
+    _MAX_TABLE_ORDER,
+    _integer,
+    _integer_array,
+    _perm,
+    _permutation_table,
+    _positive,
+)
+from ._permutation import Perm as Perm
+from .graph import (
+    CyclicLift,
+    CyclicParityCheck,
+    FiniteGroup,
+    GroupAlgebraParityCheck,
+    SparseParityCheck,
+)
 
 __all__ = [
     "ActionBlock",
@@ -28,11 +43,11 @@ __all__ = [
     "Quotient",
     "check_action",
     "is_block_system",
+    "materialize_finite_group",
 ]
 
 _MAX_CLOSURE_DEGREE = 4096
 
-Perm = NDArray[np.intp]
 E = TypeVar("E")
 Side = Literal["L", "R"]
 
@@ -54,44 +69,6 @@ class GroupAction(Protocol[E]):
     def mul(self, a: E, b: E) -> E: ...
     def inv(self, a: E) -> E: ...
     def perm(self, a: E) -> Perm: ...
-
-
-def _integer(x: Any, name: str) -> int:
-    if isinstance(x, (bool, np.timedelta64)) or not isinstance(x, (int, np.integer)):
-        raise TypeError(f"{name} must be an integer, got {x!r}")
-    return int(x)
-
-
-def _positive(x: Any, name: str) -> int:
-    n = _integer(x, name)
-    if n < 1:
-        raise ValueError(f"{name} must be positive, got {n}")
-    return n
-
-
-def _integer_array(values: Any, name: str) -> np.ndarray:
-    if isinstance(values, (bytes, bytearray, memoryview, np.ma.MaskedArray)):
-        raise TypeError(f"{name} cannot be a byte buffer or masked array")
-    # Avoid silently promoting a mixed list of bools and ints to integer dtype.
-    if not isinstance(values, np.ndarray):
-        if not isinstance(values, Sequence) or any(
-            isinstance(x, (bool, np.timedelta64)) or not isinstance(x, (int, np.integer))
-            for x in values
-        ):
-            raise ValueError(f"{name} must be an integer sequence")
-    return np.asarray(values)
-
-
-def _perm(values: Any, degree: int) -> Perm:
-    p = _integer_array(values, "permutation")
-    if p.shape != (degree,) or p.dtype.kind not in "iu":
-        raise ValueError(f"expected a 1D integer permutation of length {degree}")
-    if int(p.min()) < 0 or int(p.max()) >= degree:
-        raise ValueError(f"permutation entries must be in 0..{degree - 1}")
-    result = p.astype(np.intp, copy=True)
-    if not np.bincount(result, minlength=degree).all():
-        raise ValueError("permutation must be a bijection")
-    return result
 
 
 def check_action(action: GroupAction[Any], elems: Iterable[Any]) -> None:
@@ -172,7 +149,7 @@ class FiniteGroupAction:
     def identity(self) -> int:
         return 0
 
-    def _element(self, a: int) -> int:
+    def _element(self, a: Any) -> int:
         a = _integer(a, "group element")
         if not 0 <= a < self.group.order:
             raise ValueError(f"group element {a} out of range")
@@ -734,6 +711,38 @@ class CSSAlgebra:
 
         return expand(self.hx, self._x_check_order), expand(self.hz, self._z_check_order)
 
+    def to_cyclic(
+        self, generator: Any | None = None, *, cosets: str = "left"
+    ) -> tuple[CyclicLift, CyclicLift]:
+        """Lift both checks with shared variable gathers into the code-order matrices.
+
+        An integer on a FiniteGroupAction selects Rust label propagation. An
+        explicit permutation must commute with every term and have equal-length
+        cycles. For permutation lifts the generator lists are empty (no group
+        labels) and cosets is only metadata.
+
+        Automatic search maximizes lift then joint monomiality over the
+        centralizer for transitive terms, or commuting cyclic translations for
+        disconnected terms, plus Rust candidates for groups of order <= 4096.
+        The identity gives a lift of one if no larger lift is found.
+        """
+        if not isinstance(cosets, str) or cosets.lower() not in ("left", "right"):
+            raise ValueError("cosets must be 'left' or 'right'")
+        lx, lz = _canonical_lifts(self, generator, cosets.lower())
+
+        def gather(perm: NDArray[np.int64], order: Perm | None) -> NDArray[np.int64]:
+            return perm if order is None else np.argsort(order)[perm].astype(np.int64, copy=False)
+
+        variables = gather(lx.variable_perm, self._qubit_order)
+        return (
+            lx._replace(
+                check_perm=gather(lx.check_perm, self._x_check_order), variable_perm=variables
+            ),
+            lz._replace(
+                check_perm=gather(lz.check_perm, self._z_check_order), variable_perm=variables
+            ),
+        )
+
     def matches(self, hx: Any, hz: Any) -> bool:
         x, z = gf2.as_binary_csr(hx), gf2.as_binary_csr(hz)
         if x.shape != self.hx.shape or z.shape != self.hz.shape:
@@ -1082,3 +1091,195 @@ def _decode(cls: type[CSSAlgebra], d: Mapping[str, Any]) -> CSSAlgebra:
     if upgraded != lowered:
         raise ValueError("action provenance does not reproduce terms")
     return upgraded
+
+
+def materialize_finite_group(
+    action: GroupAction[Any], generators: Iterable[Any], *, max_order: int = 4096
+) -> tuple[FiniteGroup, tuple[int, ...], dict[bytes, int]] | None:
+    """Return the image group, stabilizer of zero and np.intp permutation byte indices.
+
+    Return None if the image order exceeds min(max_order, 4096). For transitive
+    images the left cosets are in point order, so no further gather is needed.
+    Otherwise the coset space represents just the orbit of zero.
+    """
+    result = _permutation_table((action.perm(g) for g in generators), action.degree, max_order)
+    if result is None:
+        return None
+    table, stabilizer, indices = result
+    return FiniteGroup.from_mul_table(table), stabilizer, indices
+
+
+def _centralizer(perms: list[Perm], n: int) -> Iterator[Perm]:
+    """Enumerate nonidentity candidates by increasing image of zero."""
+    points = [0]
+    seen = {0}
+    tree = []
+    for u in points:
+        for p in perms:
+            v = int(p[u])
+            if v not in seen:
+                seen.add(v)
+                points.append(v)
+                tree.append((u, p, v))
+
+    if len(points) != n:
+        # A single root does not determine a map on disconnected orbits.
+        # Try translations, including ones exchanging these orbits.
+        x = np.arange(n, dtype=np.intp)
+        for y in range(1, n):
+            tau = (x + y) % n
+            if all(np.array_equal(tau[p], p[tau]) for p in perms):
+                yield tau
+        return
+
+    # Propagate a batch of root images along a Schreier tree. Checking all
+    # edges makes the map equivariant, hence surjective by transitivity.
+    batch = max(1, (1 << 20) // n)
+    for start in range(1, n, batch):
+        stop = min(start + batch, n)
+        images = np.empty((n, stop - start), dtype=np.intp)
+        images[0] = np.arange(start, stop)
+        for u, p, v in tree:
+            images[v] = p[images[u]]
+        for tau in images.T.copy():
+            if all(np.array_equal(tau[p], p[tau]) for p in perms):
+                yield tau
+
+
+def _orbit_order(tau: Perm) -> tuple[int, Perm]:
+    """Gather equal-length orbits in order of their least points."""
+    seen = set()
+    ordered = []
+    length = 0
+    for root in range(len(tau)):
+        if root in seen:
+            continue
+        start = len(ordered)
+        x = root
+        while x not in seen:
+            seen.add(x)
+            ordered.append(x)
+            x = int(tau[x])
+        if length and len(ordered) - start != length:
+            raise ValueError("generator must have uniform orbit size")
+        length = len(ordered) - start
+    return length, np.asarray(ordered, dtype=np.intp)
+
+
+class _OrbitLift(NamedTuple):
+    length: int
+    order: Perm
+    x_cells: dict[Pair, set[int]]
+    z_cells: dict[Pair, set[int]]
+
+    @classmethod
+    def build(cls, alg: CSSAlgebra, length: int, order: Perm) -> _OrbitLift:
+        positions = np.argsort(order)
+        reps = order[::length]
+        m = len(reps)
+
+        def cells(h: ActionParityCheck) -> dict[Pair, set[int]]:
+            # At column phase zero, a term landing at row phase k has shift -k.
+            result: dict[Pair, set[int]] = {}
+            for r, c, pid in h._terms.tolist():
+                for j, pos in enumerate(positions[h._perms[pid, reps]].tolist()):
+                    cell = result.setdefault((r * m + pos // length, c * m + j), set())
+                    cell.symmetric_difference_update(((-pos) % length,))
+            return result
+
+        return cls(length, order, cells(alg.hx), cells(alg.hz))
+
+    @property
+    def monomial(self) -> bool:
+        return all(
+            len(cell) <= 1 for cells in (self.x_cells, self.z_cells) for cell in cells.values()
+        )
+
+    def expand(self, alg: CSSAlgebra, cosets: str) -> tuple[CyclicLift, CyclicLift]:
+        # Only allocate the dense base for the winning permutation.
+        m = alg.degree // self.length
+
+        def gather(count: int) -> NDArray[np.int64]:
+            return (np.arange(count, dtype=np.int64)[:, None] * alg.degree + self.order).ravel()
+
+        variables = gather(alg.n_col_blocks)
+
+        def lift(h: ActionParityCheck, cells: dict[Pair, set[int]]) -> CyclicLift:
+            rows, cols = h.block_shape
+            # Mirror Rust's 256 MiB cap on a base of Vec<i64> cells.
+            if rows * cols * m * m * 3 * np.dtype(np.intp).itemsize > 256 * 1024**2:
+                raise MemoryError("cyclic base exceeds Rust's 256 MiB size limit")
+            blocks: list[list[list[int]]] = [[[] for _ in range(cols * m)] for _ in range(rows * m)]
+            for (r, c), shifts in cells.items():
+                blocks[r][c] = sorted(shifts)
+            mono = all(len(shifts) <= 1 for shifts in cells.values())
+            return CyclicLift(
+                CyclicParityCheck(blocks, self.length),
+                gather(rows),
+                variables,
+                [],
+                [],
+                cosets,
+                mono,
+            )
+
+        return lift(alg.hx, self.x_cells), lift(alg.hz, self.z_cells)
+
+
+def _canonical_lifts(alg: CSSAlgebra, generator: Any, cosets: str) -> tuple[CyclicLift, CyclicLift]:
+    best: tuple[CyclicLift, CyclicLift] | None = None
+    score = (0, False)
+    action = alg.action
+    if isinstance(action, FiniteGroupAction) and (
+        isinstance(generator, (int, np.integer))
+        or (generator is None and action.group.order <= _MAX_TABLE_ORDER)
+    ):
+        hx, hz = alg.hx.to_group_algebra(), alg.hz.to_group_algebra()
+
+        def rust(g: int) -> tuple[CyclicLift, CyclicLift]:
+            x = hx.to_cyclic(g, cosets=cosets)
+            return x, hz.to_cyclic_with_variable_generators(x.variable_generators, x.cosets)
+
+        if generator is not None:
+            return rust(action._element(generator))
+        # A uniform orbit size divides both degree and element order. On
+        # cosets this upper bound need not be attained, so break ties by g.
+        group = action.group
+        bounds = [(gcd(alg.degree, group.element_order(g)), -g) for g in range(1, group.order)]
+        best_g = 0
+        for bound, neg_g in sorted(bounds, reverse=True):
+            if (bound, True, neg_g) <= (*score, -best_g):
+                break
+            try:
+                x, z = rust(-neg_g)
+            except ValueError:
+                continue  # Incompatible labels or nonuniform orbits.
+            candidate = (x.check.lift, x.monomial and z.monomial)
+            if (*candidate, neg_g) > (*score, -best_g):
+                score, best_g, best = candidate, -neg_g, (x, z)
+        if best is not None and score == (alg.degree, True):
+            return best
+
+    perms = list({p.tobytes(): p for h in (alg.hx, alg.hz) for p in h._perms}.values())
+    if generator is not None:
+        tau = _perm(generator, alg.degree)
+        if any(not np.array_equal(tau[p], p[tau]) for p in perms):
+            raise ValueError("generator must commute with every X and Z term")
+        return _OrbitLift.build(alg, *_orbit_order(tau)).expand(alg, cosets)
+
+    winner = None
+    for tau in _centralizer(perms, alg.degree):
+        length, order = _orbit_order(tau)
+        if (length, True) <= score:
+            continue
+        orbit = _OrbitLift.build(alg, length, order)
+        candidate = (length, orbit.monomial)
+        if candidate > score:
+            score, winner = candidate, orbit
+            if score == (alg.degree, True):
+                break
+    if winner is None:
+        if best is not None:
+            return best
+        winner = _OrbitLift.build(alg, 1, np.arange(alg.degree, dtype=np.intp))
+    return winner.expand(alg, cosets)
