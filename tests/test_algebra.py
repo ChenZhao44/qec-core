@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pickle
+import zipfile
 from dataclasses import FrozenInstanceError
 from math import gcd
 from typing import Any
@@ -15,11 +17,16 @@ from qec_core import (
     ActionBlock,
     ActionParityCheck,
     AffineAction,
+    CSSAlgebra,
+    CSSCode,
     FiniteGroup,
     FiniteGroupAction,
     GroupAlgebraParityCheck,
     PermutationAction,
+    Quotient,
     check_action,
+    io,
+    is_block_system,
 )
 
 
@@ -212,9 +219,9 @@ def test_order_and_cancellation():
     assert_lower(h)
 
 
-@pytest.mark.parametrize(
-    ("p", "f", "g"),
-    [
+KASAI = {
+    p: (f, g)
+    for p, f, g in [
         (
             96,
             [(5, 41), (85, 77), (73, 66), (1, 0), (1, 72), (37, 9)],
@@ -225,9 +232,13 @@ def test_order_and_cancellation():
             [(763, 435), (679, 69), (397, 330), (61, 18), (697, 612), (373, 246)],
             [(289, 496), (257, 640), (625, 200), (41, 524), (193, 672), (449, 672)],
         ),
-    ],
-)
-def test_kasai_apm(p, f, g):
+    ]
+}
+
+
+@pytest.mark.parametrize("p", KASAI)
+def test_kasai_apm(p):
+    f, g = KASAI[p]
     # Table A1 (arXiv:2604.16209) and Table 1 (arXiv:2601.08824).
     action = AffineAction(p)
     x = np.arange(p)
@@ -430,3 +441,431 @@ def test_bad_inputs():
     for block in [(0, 0, "X", []), (-1, 0, "L", []), (0, 1, "L", []), (True, 0, "L", [])]:
         with pytest.raises((ValueError, TypeError)):
             ActionParityCheck(Triangle(), (1, 1), [block])
+
+
+def kasai(p: int) -> CSSAlgebra:
+    # qec-codes KasaiCode.p96_d12 and .p768_d48. Their X maps act on rows.
+    f, g = KASAI[p]
+    a = AffineAction(p)
+    x = ActionParityCheck(
+        a,
+        (3, 12),
+        (
+            (r, c, "L", [a.inv((f + g)[c // 6 * 6 + (c - r) % 6])])
+            for r in range(3)
+            for c in range(12)
+        ),
+    )
+    z = ActionParityCheck(
+        a,
+        (3, 12),
+        ((r, c, "L", [(g + f)[c // 6 * 6 + (r - c) % 6]]) for r in range(3) for c in range(12)),
+    )
+    return CSSAlgebra(x, z)
+
+
+@pytest.mark.parametrize("p,count,hints", [(96, 10, 10), (768, 28, 16)])
+def test_kasai_quotients(p, count, hints):
+    alg = kasai(p)
+    assert not alg._cache
+    qs = alg.quotients()
+    assert len(qs) == count
+    assert sum(q.source == "hint" for q in qs) == hints
+    assert all(is_block_system(alg, q) for q in qs)
+    assert len({q.qubit_class.tobytes() for q in qs}) == count
+    assert alg.quotients()[0] is qs[0]
+
+
+def two_block(group, stabilizer=None):
+    return GroupAlgebraParityCheck.two_block(group, [0, 1, 2], [1, 4], stabilizer=stabilizer)
+
+
+def interleaved():
+    x, z = two_block(FiniteGroup.cyclic(12))
+    return CSSAlgebra.from_group_algebra(
+        x,
+        z,
+        qubit_order=np.arange(24).reshape(2, 12).T.ravel(),
+        x_check_order=np.roll(np.arange(12), 3),
+        z_check_order=np.roll(np.arange(12), -1),
+    )
+
+
+def test_css_orders_and_edges():
+    alg = interleaved()
+    x, z = alg.matrices()
+    for basis, m, h, order in (
+        ("X", x, alg.hx, alg.x_check_order),
+        ("z", z, alg.hz, alg.z_check_order),
+    ):
+        assert m.has_canonical_format and m.dtype == np.uint8
+        assert order is not None
+        assert_array_equal(m.toarray(), h.to_dense()[order][:, alg.qubit_order])
+        edges = [edge for _, _, term in alg.term_edges(basis) for edge in term]
+        assert len(edges) == m.nnz
+        assert set(edges) == set(zip(*m.nonzero(), strict=True))
+    assert alg.matches(x, z)
+    assert alg.dual().matches(z, x)
+    assert alg.dual().dual() == alg
+    assert alg.qubit_order is not None
+    alg.qubit_order[:] = 0
+    assert alg.matches(x, z)
+    assert CSSAlgebra(alg.hx, alg.hz) == CSSAlgebra(
+        alg.hx, alg.hz, qubit_order=np.arange(24), x_check_order=np.arange(12)
+    )
+    assert alg != CSSAlgebra(alg.hx, alg.hz)
+    with pytest.raises(ValueError):
+        alg.term_edges("Y")
+    with pytest.raises(FrozenInstanceError):
+        alg.hx = alg.hz  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(ValueError):
+        CSSAlgebra(alg.hx, alg.hz, z_check_order=[0] * 12)
+    with pytest.raises(ValueError):
+        CSSAlgebra(alg.hx, alg.hz.lower())
+    with pytest.raises(ValueError):
+        CSSAlgebra(alg.hx, ActionParityCheck(alg.action, (1, 1), []))
+    with pytest.raises(ValueError):
+        CSSAlgebra.from_group_algebra(
+            two_block(dihedral(6))[0], two_block(FiniteGroup.cyclic(12))[1]
+        )
+    for q in alg.quotients():
+        assert is_block_system(alg, q)
+        assert np.all(q.qubit_class[::2] < q.n_classes // 2)
+        assert np.all(q.qubit_class[1::2] >= q.n_classes // 2)
+
+
+def test_code_algebra():
+    class Child(CSSCode):
+        pass
+
+    alg = interleaved()
+    x, z = alg.matrices()
+    code = Child.from_algebra(alg, name="example")
+    assert isinstance(code, Child) and code.algebra is alg
+    assert CSSCode.from_any(alg).algebra == alg
+    assert code.dual().algebra == alg.dual()
+    with pytest.raises(ValueError, match="algebra"):
+        CSSCode(z, x, algebra=alg)
+    assert CSSCode(z, x, algebra=alg, validate=False).algebra is alg
+    for a, b in [(x[:-1], z), (x, z[:-1]), (x[:, :-1], z[:, :-1])]:
+        with pytest.raises(ValueError, match="dimensions"):
+            CSSCode(a, b, algebra=alg, validate=False)
+    with pytest.raises(TypeError):
+        CSSCode(x, z, algebra=object())  # pyright: ignore[reportArgumentType]
+    with pytest.raises(AttributeError):
+        code.algebra = None  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_quotient_validation():
+    labels = np.array([2, 0, 1], dtype=np.intp)
+    q = Quotient("p", "user", labels, 3)
+    labels[:] = 1
+    assert not q.qubit_class.flags.writeable
+    assert q == Quotient("p", "user", np.array([2, 0, 1]), 3)
+    assert q != Quotient("other", "user", q.qubit_class, 3)
+    assert not is_block_system(interleaved(), q)
+    for a, n in [([0], 0), ([0], True), ([False], 1), ([1.0], 2), ([[0]], 1), ([-1], 2), ([2], 2)]:
+        with pytest.raises((TypeError, ValueError)):
+            Quotient("p", "user", np.asarray(a), n)
+
+
+def test_dihedral_quotients():
+    group = dihedral(12)
+    x, z = two_block(group)
+    alg = CSSAlgebra.from_group_algebra(x, z)
+    expected = set()
+    for normal in group.normal_subgroups(limit=256):
+        if 1 < len(normal) < group.order:
+            h, p = x.quotient(normal)
+            expected.add(tuple(np.r_[p, p + h.degree]))
+    qs = alg.quotients()
+    assert {tuple(q.qubit_class) for q in qs} == expected
+    assert all(q.source == "normal-subgroup" and is_block_system(alg, q) for q in qs)
+    assert qs == sorted(qs, key=lambda q: (q.n_classes, q.label))
+    assert alg.quotients(limit=0) == []
+    assert len(alg.quotients(limit=1)) == 1
+    assert alg.quotients(limit=1)[0].source == "closure"
+
+
+def test_conjugate_partitions():
+    alg = CSSAlgebra.from_group_algebra(*two_block(dihedral(6)))
+    # Left cosets of <s> and <r^2 s>. Right multiplication by r or r^4
+    # sends the second partition onto the first, up to label renaming.
+    i = np.arange(12)
+    a = i % 6
+    b = (i - 2 * (i // 6)) % 6
+    assert is_block_system(alg, Quotient("conjugate", "user", np.r_[a, 6 + b], 12))
+    assert not is_block_system(alg, Quotient("shared", "user", np.r_[a, 6 + a], 12))
+    assert not is_block_system(alg, Quotient("spanning", "user", np.r_[a, b], 6))
+
+
+def test_both_sectors_required():
+    a = PermutationAction(4)
+    x = ActionParityCheck(a, (1, 1), [(0, 0, "L", [a.identity()])])
+    z = ActionParityCheck(a, (1, 1), [(0, 0, "L", [a.identity(), (0, 2, 1, 3)])])
+    q = Quotient("test", "user", np.array([0, 0, 1, 1]), 2)
+    assert is_block_system(CSSAlgebra(x, x), q)
+    assert not is_block_system(CSSAlgebra(x, z), q)
+    assert not is_block_system(CSSAlgebra(z, x), q)
+
+
+def test_orbit_seeds_and_recursion():
+    a = PermutationAction(6)
+    h = ActionParityCheck(a, (1, 1), [(0, 0, "L", [(1, 0, 3, 2, 5, 4)])])
+    alg = CSSAlgebra(h, h)
+    parts = {tuple(q.qubit_class) for q in alg.quotients()}
+    assert (0, 1, 2, 3, 4, 4) in parts
+    assert (0, 0, 1, 1, 2, 2) in parts
+    assert len(alg.quotients(limit=2)) == 2
+
+
+def test_boundary_hint():
+    assert any(p.max() == 4095 for _, p in FiniteGroupAction.cyclic(8192).block_system_hints())
+
+
+def test_degree_one(tmp_path):
+    h = ActionParityCheck(PermutationAction(1), (1, 2), [])
+    alg = CSSAlgebra(h, h)
+    assert alg.quotients() == []
+    assert CSSAlgebra.from_npz_dict(alg.to_npz_dict()) == alg
+    assert not io.load_npz_meta(CSSCode.from_algebra(alg).to_npz(tmp_path / "one.npz"))
+
+
+@pytest.mark.parametrize(
+    "kind", ["abelian", "dihedral", "coset", "affine", "interleaved", "custom", "permutation"]
+)
+def test_persistence(kind, tmp_path):
+    if kind == "custom":
+
+        class Local(Triangle):
+            pass
+
+        h = ActionParityCheck(Local(), (1, 2), [(0, c, "L", [(1, 1)]) for c in range(2)])
+        alg = CSSAlgebra(h, h)
+    elif kind == "affine":
+        alg = kasai(96)
+    elif kind == "interleaved":
+        alg = interleaved()
+    elif kind == "permutation":
+        layout = interleaved()
+        alg = CSSAlgebra(layout.hx.lower(), layout.hz.lower())
+    else:
+        group = FiniteGroup.abelian([3, 4]) if kind == "abelian" else dihedral(6)
+        alg = CSSAlgebra.from_group_algebra(*two_block(group, [0, 3] if kind == "coset" else None))
+    data = alg.to_npz_dict()
+    assert all(isinstance(a, np.ndarray) and a.dtype.kind in "iuU" for a in data.values())
+    assert CSSAlgebra.from_npz_dict({"meta_" + k: v for k, v in data.items()}) == alg
+    code = CSSCode.from_algebra(alg)
+    path = code.to_npz(tmp_path / "code.npz")
+    restored = CSSCode.from_npz(path)
+    assert restored.algebra is not None and restored.algebra == alg
+    assert type(restored.algebra.action) is (
+        PermutationAction if kind == "custom" else type(alg.action)
+    )
+    assert restored.fingerprint() == code.fingerprint()
+    assert not io.load_npz_meta(code.to_npz(path, include_algebra=False))
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        result = pickle.loads(pickle.dumps(alg, protocol=protocol))
+        assert result == alg
+        assert type(result.action) is type(restored.algebra.action)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "columns",
+        "alg_perms",
+        "alg_hx_terms",
+        "alg_hz_terms",
+        "alg_version",
+        "alg_degree",
+        "alg_prov_hx",
+        "alg_qubit_order",
+        "object",
+    ],
+)
+def test_corrupt_metadata(tmp_path, caplog, key):
+    alg = interleaved()
+    x, z = alg.matrices()
+    data = alg.to_npz_dict()
+    if key == "columns":
+        x, z = x[:, ::-1], z[:, ::-1]
+    elif key == "alg_perms":
+        data[key][0, 0] = data[key][0, 1]
+    elif key == "alg_hx_terms":
+        data[key][0, 2] = len(data["alg_perms"])
+    elif key == "alg_hz_terms":
+        data[key][0, 1] = -1
+    elif key == "alg_version":
+        data[key] = np.asarray(True)
+    elif key == "alg_degree":
+        data[key] = np.asarray([alg.degree])
+    elif key == "alg_prov_hx":
+        data[key][0, 1] = 7
+    elif key == "alg_qubit_order":
+        data[key] = data[key].astype(float)
+    path = tmp_path / "bad.npz"
+    if key == "object":
+        np.savez(
+            path,
+            Hx=x.toarray(),
+            Hz=z.toarray(),
+            meta_alg_version=1,
+            meta_alg_perms=np.asarray([{}]),
+            meta_other=np.asarray([{}]),
+        )
+        assert set(io.load_npz_meta(path, prefix="alg_")) == {"alg_version"}
+        assert "meta_other" not in caplog.text
+        assert set(io.load_npz_meta(path)) == {"alg_version"}
+        assert "meta_other" in caplog.text
+    else:
+        io.save_npz(path, x, z, **data)
+    code = CSSCode.from_npz(path, validate=False)
+    assert code.algebra is None and code.is_orthogonal()
+    assert "qec_core" in caplog.text
+
+
+def test_metadata_rejects_objects(tmp_path):
+    x, z = interleaved().matrices()
+    with pytest.raises(TypeError, match="object"):
+        io.save_npz(tmp_path / "bad.npz", x, z, extra={"value": 1})
+
+
+def test_custom_hints_are_verified_and_deduplicated():
+    class Hints(PermutationAction):
+        def block_system_hints(self):
+            yield "invalid", np.array([0, 0, 1, 1])
+            yield "parity", np.array([1, 0, 1, 0])
+            yield "duplicate", np.array([0, 1, 0, 1])
+
+    a = Hints(4)
+    h = ActionParityCheck(a, (1, 1), [(0, 0, "L", [a.identity(), (1, 2, 3, 0)])])
+    alg = CSSAlgebra(h, h)
+    assert alg.quotients() == [Quotient("parity", "hint", np.array([0, 1, 0, 1]), 2)]
+
+
+def test_corrupt_unused_permutation(caplog):
+    data = interleaved().to_npz_dict()
+    data["alg_perms"] = np.vstack([data["alg_perms"], np.zeros(12, dtype=np.int64)])
+    assert CSSAlgebra.from_npz_dict(data) is None
+    assert "bijection" in caplog.text
+
+
+def test_member_crc_failure_preserves_matrices(tmp_path, caplog):
+    code = CSSCode.from_algebra(interleaved())
+    path = tmp_path / "crc.npz"
+    assert code.algebra is not None
+    # np.savez stores each member uncompressed. Damage one payload byte
+    # while keeping its header, the ZIP directory and both matrices intact.
+    arrays: dict[str, Any] = {"meta_" + k: v for k, v in code.algebra.to_npz_dict().items()}
+    np.savez(path, Hx=code.hx_dense, Hz=code.hz_dense, **arrays)
+    with zipfile.ZipFile(path) as archive:
+        payload = archive.read("meta_alg_perms.npy")
+    raw = bytearray(path.read_bytes())
+    raw[raw.index(payload) + len(payload) - 1] ^= 1
+    path.write_bytes(raw)
+    with zipfile.ZipFile(path) as archive:
+        assert archive.testzip() == "meta_alg_perms.npy"
+    restored = CSSCode.from_npz(path)
+    assert restored.algebra is None
+    assert restored.fingerprint() == code.fingerprint()
+    assert "Skipping meta_alg_perms" in caplog.text
+
+
+def test_unsupported_metadata_compression_preserves_matrices(tmp_path, caplog):
+    code = CSSCode.from_algebra(interleaved())
+    path = code.to_npz(tmp_path / "compression.npz")
+    member = "meta_alg_perms.npy"
+    with zipfile.ZipFile(path) as archive:
+        local = archive.getinfo(member).header_offset
+    raw = bytearray(path.read_bytes())
+    # The filename follows the 46-byte fixed central directory header.
+    central = raw.rindex(member.encode()) - 46
+    assert raw[central : central + 4] == b"PK\x01\x02"
+    # Set the compression method to 65535 in both headers for this member only.
+    raw[local + 8 : local + 10] = raw[central + 10 : central + 12] = b"\xff\xff"
+    path.write_bytes(raw)
+    with zipfile.ZipFile(path) as archive, pytest.raises(NotImplementedError):
+        archive.read(member)
+    restored = CSSCode.from_npz(path)
+    assert restored.algebra is None
+    assert restored.fingerprint() == code.fingerprint()
+    assert "Skipping meta_alg_perms" in caplog.text
+
+
+def test_legacy_css_pickle(tmp_path):
+    code = CSSCode(*interleaved().matrices())
+    del code.__dict__["_algebra"]
+    restored = pickle.loads(pickle.dumps(code))
+    assert restored.algebra is None
+    assert restored.dual().algebra is None
+    path = restored.to_npz(tmp_path / "legacy.npz")
+    assert not io.load_npz_meta(path)
+    assert CSSCode.from_npz(path).fingerprint() == code.fingerprint()
+
+
+def test_legacy_subclass_from_npz(tmp_path):
+    class Legacy(CSSCode):
+        def __init__(
+            self,
+            hx,
+            hz,
+            *,
+            lx=None,
+            lz=None,
+            name=None,
+            metadata=None,
+            validate=True,
+            require_dual_logicals=True,
+        ):
+            super().__init__(
+                hx,
+                hz,
+                lx=lx,
+                lz=lz,
+                name=name,
+                metadata=metadata,
+                validate=validate,
+                require_dual_logicals=require_dual_logicals,
+            )
+
+    code = CSSCode(*interleaved().matrices())
+    loaded = Legacy.from_npz(code.to_npz(tmp_path / "plain.npz"))
+    assert isinstance(loaded, Legacy) and loaded.algebra is None
+    assert loaded.fingerprint() == code.fingerprint()
+
+
+def test_large_degree_closure_guard(monkeypatch, caplog):
+    def unexpected(*args):
+        pytest.fail("closure attempted above degree limit")
+
+    monkeypatch.setattr("qec_core.algebra._closures", unexpected)
+    for action in (FiniteGroupAction.cyclic(70000), AffineAction(8192)):
+        h = ActionParityCheck(action, (1, 1), [])
+        alg = CSSAlgebra(h, h)
+        qs = alg.quotients()
+        assert str(action.degree) in caplog.text
+        if isinstance(action, AffineAction):
+            assert len(qs) == 12
+            assert all(q.source == "hint" and is_block_system(alg, q) for q in qs)
+        else:
+            assert qs == []
+
+
+def test_finite_action_equality_respects_subclasses():
+    class Inverted(FiniteGroupAction):
+        def perm(self, a):
+            return super().perm(self.inv(a))
+
+    base = FiniteGroupAction.cyclic(5)
+    other = Inverted(base.group)
+    assert base != other and other != base
+    assert other == Inverted(base.group)
+
+
+def test_strict_partition_and_basis_inputs():
+    for bad in ([True, 1], [np.bool_(False), 1], np.ma.array([0, 1], mask=[True, False])):
+        with pytest.raises((TypeError, ValueError)):
+            Quotient("bad", "user", bad, 2)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError):
+        interleaved().term_edges(None)  # pyright: ignore[reportArgumentType]
