@@ -30,6 +30,8 @@ __all__ = [
     "is_block_system",
 ]
 
+_MAX_CLOSURE_DEGREE = 4096
+
 Perm = NDArray[np.intp]
 E = TypeVar("E")
 Side = Literal["L", "R"]
@@ -67,17 +69,21 @@ def _positive(x: Any, name: str) -> int:
     return n
 
 
-def _perm(values: Any, degree: int) -> Perm:
+def _integer_array(values: Any, name: str) -> np.ndarray:
     if isinstance(values, (bytes, bytearray, memoryview, np.ma.MaskedArray)):
-        raise TypeError("permutation cannot be a byte buffer or masked array")
+        raise TypeError(f"{name} cannot be a byte buffer or masked array")
     # Avoid silently promoting a mixed list of bools and ints to integer dtype.
     if not isinstance(values, np.ndarray):
         if not isinstance(values, Sequence) or any(
             isinstance(x, (bool, np.timedelta64)) or not isinstance(x, (int, np.integer))
             for x in values
         ):
-            raise ValueError("permutation must be an integer sequence")
-    p = np.asarray(values)
+            raise ValueError(f"{name} must be an integer sequence")
+    return np.asarray(values)
+
+
+def _perm(values: Any, degree: int) -> Perm:
+    p = _integer_array(values, "permutation")
     if p.shape != (degree,) or p.dtype.kind not in "iu":
         raise ValueError(f"expected a 1D integer permutation of length {degree}")
     if int(p.min()) < 0 or int(p.max()) >= degree:
@@ -225,7 +231,7 @@ class FiniteGroupAction:
 
     def __eq__(self, other: object) -> bool:
         return (
-            isinstance(other, FiniteGroupAction)
+            type(other) is type(self)
             and self.group == other.group
             and self.stabilizer == other.stabilizer
         )
@@ -540,7 +546,7 @@ class Quotient:
         ):
             raise ValueError("invalid quotient label or source")
         n = _positive(self.n_classes, "n_classes")
-        a = np.asarray(self.qubit_class)
+        a = _integer_array(self.qubit_class, "qubit_class")
         if a.ndim != 1 or a.dtype.kind not in "iu":
             raise ValueError("qubit_class must be a 1D integer array")
         if a.size and (
@@ -749,6 +755,8 @@ class CSSAlgebra:
 
     def term_edges(self, basis: str) -> list[tuple[int, int, tuple[Pair, ...]]]:
         """Keep canonical block coordinates and row traversal, returning edges in code indices."""
+        if not isinstance(basis, str):
+            raise TypeError("basis must be a string")
         if basis.lower() == "x":
             h, rows = self.hx, self._x_check_order
         elif basis.lower() == "z":
@@ -774,10 +782,16 @@ class CSSAlgebra:
         )
 
     def quotients(self, *, limit: int = 256) -> list[Quotient]:
-        """Find up to limit verified shared partitions, narrowest first.
+        """Find up to ``limit`` verified shared partitions.
+
+        The search stops at ``limit`` before sorting by ``n_classes`` and label.
+        A truncated search can therefore miss narrower partitions.
 
         Regular finite actions use normal-subgroup hints when available.
-        Other actions also search congruences of the surviving term images.
+        FiniteGroupAction skips hints with quotient order |G/N| > 4096.
+        Other actions and failed finite-group searches use congruence closure
+        of the surviving term images up to degree 4096. Above that degree
+        only verified hints are returned.
         """
         limit = _integer(limit, "limit")
         if limit <= 0 or self.degree < 2:
@@ -918,11 +932,18 @@ def _quotients(alg: CSSAlgebra, limit: int) -> list[Quotient]:
             if len(found) >= limit:
                 break
     if not regular and len(found) < limit:
-        perms = np.vstack((alg.hx.terms()[1], alg.hz.terms()[1]))
-        for i, proj in enumerate(_closures(alg.degree, perms)):
-            consider(f"closure {i}", "closure", proj)
-            if len(found) >= limit:
-                break
+        if alg.degree > _MAX_CLOSURE_DEGREE:
+            logging.getLogger("qec_core").warning(
+                "Skipping congruence closure at degree %d (limit %d), returning verified hints only",
+                alg.degree,
+                _MAX_CLOSURE_DEGREE,
+            )
+        else:
+            perms = np.vstack((alg.hx.terms()[1], alg.hz.terms()[1]))
+            for i, proj in enumerate(_closures(alg.degree, perms)):
+                consider(f"closure {i}", "closure", proj)
+                if len(found) >= limit:
+                    break
     return sorted(found.values(), key=lambda q: (q.n_classes, q.label))[:limit]
 
 

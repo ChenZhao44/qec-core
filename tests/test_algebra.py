@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import zipfile
 from dataclasses import FrozenInstanceError
 from math import gcd
 from typing import Any
@@ -748,3 +749,102 @@ def test_corrupt_unused_permutation(caplog):
     data["alg_perms"] = np.vstack([data["alg_perms"], np.zeros(12, dtype=np.int64)])
     assert CSSAlgebra.from_npz_dict(data) is None
     assert "bijection" in caplog.text
+
+
+def test_member_crc_failure_preserves_matrices(tmp_path, caplog):
+    code = CSSCode.from_algebra(interleaved())
+    path = tmp_path / "crc.npz"
+    assert code.algebra is not None
+    # np.savez stores each member uncompressed. Damage one payload byte
+    # while keeping its header, the ZIP directory and both matrices intact.
+    arrays: dict[str, Any] = {"meta_" + k: v for k, v in code.algebra.to_npz_dict().items()}
+    np.savez(path, Hx=code.hx_dense, Hz=code.hz_dense, **arrays)
+    with zipfile.ZipFile(path) as archive:
+        payload = archive.read("meta_alg_perms.npy")
+    raw = bytearray(path.read_bytes())
+    raw[raw.index(payload) + len(payload) - 1] ^= 1
+    path.write_bytes(raw)
+    with zipfile.ZipFile(path) as archive:
+        assert archive.testzip() == "meta_alg_perms.npy"
+    restored = CSSCode.from_npz(path)
+    assert restored.algebra is None
+    assert restored.fingerprint() == code.fingerprint()
+    assert "Skipping meta_alg_perms" in caplog.text
+
+
+def test_legacy_css_pickle(tmp_path):
+    code = CSSCode(*interleaved().matrices())
+    del code.__dict__["_algebra"]
+    restored = pickle.loads(pickle.dumps(code))
+    assert restored.algebra is None
+    assert restored.dual().algebra is None
+    path = restored.to_npz(tmp_path / "legacy.npz")
+    assert not io.load_npz_meta(path)
+    assert CSSCode.from_npz(path).fingerprint() == code.fingerprint()
+
+
+def test_legacy_subclass_from_npz(tmp_path):
+    class Legacy(CSSCode):
+        def __init__(
+            self,
+            hx,
+            hz,
+            *,
+            lx=None,
+            lz=None,
+            name=None,
+            metadata=None,
+            validate=True,
+            require_dual_logicals=True,
+        ):
+            super().__init__(
+                hx,
+                hz,
+                lx=lx,
+                lz=lz,
+                name=name,
+                metadata=metadata,
+                validate=validate,
+                require_dual_logicals=require_dual_logicals,
+            )
+
+    code = CSSCode(*interleaved().matrices())
+    loaded = Legacy.from_npz(code.to_npz(tmp_path / "plain.npz"))
+    assert isinstance(loaded, Legacy) and loaded.algebra is None
+    assert loaded.fingerprint() == code.fingerprint()
+
+
+def test_large_degree_closure_guard(monkeypatch, caplog):
+    def unexpected(*args):
+        pytest.fail("closure attempted above degree limit")
+
+    monkeypatch.setattr("qec_core.algebra._closures", unexpected)
+    for action in (FiniteGroupAction.cyclic(70000), AffineAction(8192)):
+        h = ActionParityCheck(action, (1, 1), [])
+        alg = CSSAlgebra(h, h)
+        qs = alg.quotients()
+        assert str(action.degree) in caplog.text
+        if isinstance(action, AffineAction):
+            assert len(qs) == 12
+            assert all(q.source == "hint" and is_block_system(alg, q) for q in qs)
+        else:
+            assert qs == []
+
+
+def test_finite_action_equality_respects_subclasses():
+    class Inverted(FiniteGroupAction):
+        def perm(self, a):
+            return super().perm(self.inv(a))
+
+    base = FiniteGroupAction.cyclic(5)
+    other = Inverted(base.group)
+    assert base != other and other != base
+    assert other == Inverted(base.group)
+
+
+def test_strict_partition_and_basis_inputs():
+    for bad in ([True, 1], [np.bool_(False), 1], np.ma.array([0, 1], mask=[True, False])):
+        with pytest.raises((TypeError, ValueError)):
+            Quotient("bad", "user", bad, 2)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError):
+        interleaved().term_edges(None)  # pyright: ignore[reportArgumentType]

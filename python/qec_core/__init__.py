@@ -50,9 +50,9 @@ __all__ = [
     "code",
     "dem",
     "gf2",
-    "is_block_system",
     "graph",
     "io",
+    "is_block_system",
     "symplectic",
     "__version__",
 ]

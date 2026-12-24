@@ -103,6 +103,9 @@ class CSSCode:
     defensive copies so callers cannot mutate cached internal state.
     """
 
+    # Pickles written before v0.6 have no instance attribute for this field.
+    _algebra: CSSAlgebra | None = None
+
     def __init__(
         self,
         hx: Any,
@@ -432,15 +435,17 @@ class CSSCode:
                 "Ignoring algebra inconsistent with matrices in %s", p
             )
             algebra = None
+        # Keep algebra-free archives compatible with older subclass constructors.
+        extra: dict[str, Any] = {"algebra": algebra} if algebra is not None else {}
         return cls(
             d["Hx"],
             d["Hz"],
             lx=d.get("Lx"),
             lz=d.get("Lz"),
-            algebra=algebra,
             name=name or p.stem,
             validate=validate,
             require_dual_logicals=require_dual_logicals,
+            **extra,
         )
 
     @classmethod
