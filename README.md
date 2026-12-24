@@ -18,6 +18,7 @@ Core GF(2) linear algebra and foundational primitives for quantum error correcti
   - `qec_core.gf2`: compiled Rust extension (`qec_core._core`, `abi3-py310`, `numpy>=1.24`) with 64-bit little-endian NumPy fallback + `as_binary_csr` and `css_logicals_csr`.
   - `qec_core.graph`: `SparseParityCheck`, `CyclicParityCheck`, `FiniteGroup`, `GroupAlgebraParityCheck`, and `CyclicLift` backed by `qec-graph`.
   - `qec_core.symplectic`: binary symplectic inner product, Pauli string conversion, weights, and canonical stabilizer logical bases via symplectic Gram-Schmidt.
+  - `qec_core.algebra`: group actions, `ActionParityCheck`, and `CSSAlgebra` with verified block systems (`Quotient`, `is_block_system`). Use `CSSCode.from_algebra(alg)` to retain structure through duality and NPZ round trips. Custom actions reload as explicit permutations.
   - `qec_core.code`: `CSSCode`, `Sector`, and `StabilizerCode` (including Bierbrauer isometry reduction).
   - `qec_core.io`: `.npz` (CSR/dense), `.mtx` (MatrixMarket), `.cpm` (`CPM_CSS_V1`), `.alist`, `.txt`, `.npy` I/O and canonical SHA-256 fingerprints (`qecdist-css-v1`, `qec-core-stab-v1`).
   - `qec_core.dem`: Detector Error Model frontend (`DEMProblem`, `DEMReduction`, `flatten_dem`, `dem_to_matrices`, `combine_xor_probability`, `parity_probability`, `llr_weights`, `merge_duplicate_mechanisms`, `reduce_dem`, `fold_dem`, and syndrome/logical verification); Stim import uses the optional extra `qec-core[stim]`.

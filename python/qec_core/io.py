@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import io as _io
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from . import gf2
 __all__ = [
     "css_fingerprint",
     "load_npz",
+    "load_npz_meta",
     "read_01txt",
     "read_alist",
     "read_cpm",
@@ -165,6 +167,19 @@ def load_npz(path: str | Path, *, allow_duplicates: bool = False) -> dict[str, s
     return out
 
 
+def load_npz_meta(path: str | Path, *, prefix: str = "") -> dict[str, np.ndarray]:
+    """Read selected metadata arrays without pickle, stripping only the meta_ prefix."""
+    out = {}
+    with np.load(path, allow_pickle=False) as data:
+        for key in data.files:
+            if key.startswith("meta_" + prefix):
+                try:
+                    out[key[5:]] = data[key]
+                except ValueError as exc:
+                    logging.getLogger("qec_core").warning("Skipping %s in %s: %s", key, path, exc)
+    return out
+
+
 def save_npz(
     path: str | Path,
     hx: Any,
@@ -185,7 +200,10 @@ def save_npz(
         payload[f"{key}_indices"] = csr.indices.astype(np.int64)
         payload[f"{key}_shape"] = np.array(csr.shape, dtype=np.int64)
     for k, v in meta.items():
-        payload[f"meta_{k}"] = np.asarray(v)
+        arr = np.asarray(v)
+        if arr.dtype.hasobject:
+            raise TypeError(f"metadata {k!r} has object dtype and would require pickle")
+        payload[f"meta_{k}"] = arr
     with p.open("wb") as fh:
         np.savez_compressed(fh, **payload)  # pyright: ignore[reportArgumentType]
     return p

@@ -7,10 +7,13 @@ from .algebra import (
     ActionBlock,
     ActionParityCheck,
     AffineAction,
+    CSSAlgebra,
     FiniteGroupAction,
     GroupAction,
     PermutationAction,
+    Quotient,
     check_action,
+    is_block_system,
 )
 from .code import CSSCode, Sector, StabilizerCode
 from .dem import DEMProblem, DEMReduction
@@ -22,11 +25,12 @@ from .graph import (
     SparseParityCheck,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __all__ = [
     "ActionBlock",
     "ActionParityCheck",
     "AffineAction",
+    "CSSAlgebra",
     "CSSCode",
     "CyclicLift",
     "CyclicParityCheck",
@@ -37,6 +41,7 @@ __all__ = [
     "GroupAction",
     "GroupAlgebraParityCheck",
     "PermutationAction",
+    "Quotient",
     "Sector",
     "SparseParityCheck",
     "StabilizerCode",
@@ -45,6 +50,7 @@ __all__ = [
     "code",
     "dem",
     "gf2",
+    "is_block_system",
     "graph",
     "io",
     "symplectic",

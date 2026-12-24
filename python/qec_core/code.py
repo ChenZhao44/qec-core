@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from numpy.typing import NDArray
 
 from . import gf2, symplectic
 from . import io as qio
+from .algebra import CSSAlgebra
 
 __all__ = [
     "CSSCode",
@@ -112,6 +114,7 @@ class CSSCode:
         metadata: dict[str, Any] | None = None,
         validate: bool = True,
         require_dual_logicals: bool = True,
+        algebra: CSSAlgebra | None = None,
     ) -> None:
         self._hx: sp.csr_matrix = gf2.as_binary_csr(hx)
         self._hz: sp.csr_matrix = gf2.as_binary_csr(hz)
@@ -119,6 +122,18 @@ class CSSCode:
         _, nz = _shape2(self._hz)
         if nx != nz:
             raise ValueError(f"Hx and Hz must have the same number of qubits: {nx} != {nz}")
+        if algebra is not None:
+            if not isinstance(algebra, CSSAlgebra):
+                raise TypeError("algebra must be a CSSAlgebra")
+            if (algebra.n, algebra.num_checks_x, algebra.num_checks_z) != (
+                nx,
+                self.num_checks_x,
+                self.num_checks_z,
+            ):
+                raise ValueError("algebra dimensions do not match Hx and Hz")
+            if validate and not algebra.matches(self._hx, self._hz):
+                raise ValueError("algebra does not match Hx and Hz")
+        self._algebra = algebra
         if validate and not self.is_orthogonal():
             raise ValueError("Hx and Hz are not orthogonal over GF(2): Hx @ Hz.T != 0")
 
@@ -195,6 +210,39 @@ class CSSCode:
 
         self.name: str = name or f"css_{self.n}"
         self.metadata: dict[str, Any] = dict(metadata) if metadata else {}
+
+    @property
+    def algebra(self) -> CSSAlgebra | None:
+        """Optional action description of both check matrices."""
+        return self._algebra
+
+    @classmethod
+    def from_algebra(
+        cls,
+        algebra: CSSAlgebra,
+        *,
+        lx: Any = None,
+        lz: Any = None,
+        name: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        validate: bool = True,
+        require_dual_logicals: bool = True,
+    ) -> CSSCode:
+        """Expand a layout and validate the CSS and logical constraints."""
+        if not isinstance(algebra, CSSAlgebra):
+            raise TypeError("algebra must be a CSSAlgebra")
+        hx, hz = algebra.matrices()
+        return cls(
+            hx,
+            hz,
+            algebra=algebra,
+            lx=lx,
+            lz=lz,
+            name=name,
+            metadata=metadata,
+            validate=validate,
+            require_dual_logicals=require_dual_logicals,
+        )
 
     @property
     def hx(self) -> sp.csr_matrix:
@@ -340,17 +388,23 @@ class CSSCode:
             name=name or f"{self.name}_dual",
             metadata=metadata,
             validate=False,
+            algebra=self._algebra.dual() if self._algebra is not None else None,
         )
 
     def to_stabilizer(self) -> StabilizerCode:
         """Convert to a general binary symplectic :class:`StabilizerCode`."""
         return StabilizerCode.from_css(self)
 
-    def to_npz(self, path: str | Path, *, include_logicals: bool = False) -> Path:
+    def to_npz(
+        self, path: str | Path, *, include_logicals: bool = False, include_algebra: bool = True
+    ) -> Path:
         """Write code matrices to compressed CSR ``.npz``."""
         lx = self.lx if include_logicals else None
         lz = self.lz if include_logicals else None
-        return qio.save_npz(path, self._hx, self._hz, lx, lz)
+        meta = {}
+        if include_algebra and self._algebra is not None and self._algebra.degree > 1:
+            meta = self._algebra.to_npz_dict()
+        return qio.save_npz(path, self._hx, self._hz, lx, lz, **meta)
 
     def to_mtx(self, stem: str | Path) -> tuple[Path, Path]:
         """Write ``<stem>_Hx.mtx`` and ``<stem>_Hz.mtx``."""
@@ -371,11 +425,19 @@ class CSSCode:
     ) -> CSSCode:
         p = Path(path)
         d = qio.load_npz(p)
+        meta = qio.load_npz_meta(p, prefix="alg_")
+        algebra = CSSAlgebra.from_npz_dict(meta) if meta else None
+        if algebra is not None and not algebra.matches(d["Hx"], d["Hz"]):
+            logging.getLogger("qec_core").warning(
+                "Ignoring algebra inconsistent with matrices in %s", p
+            )
+            algebra = None
         return cls(
             d["Hx"],
             d["Hz"],
             lx=d.get("Lx"),
             lz=d.get("Lz"),
+            algebra=algebra,
             name=name or p.stem,
             validate=validate,
             require_dual_logicals=require_dual_logicals,
@@ -438,10 +500,14 @@ class CSSCode:
     ) -> CSSCode:
         """Wrap ``obj`` as a :class:`CSSCode`.
 
-        Accepts ``CSSCode``, ``(Hx, Hz)`` pair, mapping with ``Hx``/``Hz``, a file/directory
+        Accepts ``CSSCode``, ``CSSAlgebra``, ``(Hx, Hz)`` pair, mapping with ``Hx``/``Hz``, a file/directory
         path, or objects exposing ``(hx, hz)``, ``(Hx, Hz)``, ``(HX, HZ)``, or
         ``(matrix_x, matrix_z)``.
         """
+        if isinstance(obj, CSSAlgebra):
+            return cls.from_algebra(
+                obj, name=name, validate=validate, require_dual_logicals=require_dual_logicals
+            )
         if isinstance(obj, CSSCode):
             return obj
         if isinstance(obj, (str, Path)):
