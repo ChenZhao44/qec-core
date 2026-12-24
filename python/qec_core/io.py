@@ -20,9 +20,6 @@ import hashlib
 import io as _io
 import logging
 import math
-import tokenize
-import zipfile
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -178,15 +175,7 @@ def load_npz_meta(path: str | Path, *, prefix: str = "") -> dict[str, np.ndarray
             if key.startswith("meta_" + prefix):
                 try:
                     out[key[5:]] = data[key]
-                except (
-                    ValueError,
-                    zipfile.BadZipFile,
-                    zlib.error,
-                    EOFError,
-                    tokenize.TokenError,
-                    OverflowError,
-                    MemoryError,
-                ) as exc:
+                except Exception as exc:
                     logging.getLogger("qec_core").warning("Skipping %s in %s: %s", key, path, exc)
     return out
 

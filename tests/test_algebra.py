@@ -772,6 +772,27 @@ def test_member_crc_failure_preserves_matrices(tmp_path, caplog):
     assert "Skipping meta_alg_perms" in caplog.text
 
 
+def test_unsupported_metadata_compression_preserves_matrices(tmp_path, caplog):
+    code = CSSCode.from_algebra(interleaved())
+    path = code.to_npz(tmp_path / "compression.npz")
+    member = "meta_alg_perms.npy"
+    with zipfile.ZipFile(path) as archive:
+        local = archive.getinfo(member).header_offset
+    raw = bytearray(path.read_bytes())
+    # The filename follows the 46-byte fixed central directory header.
+    central = raw.rindex(member.encode()) - 46
+    assert raw[central : central + 4] == b"PK\x01\x02"
+    # Set the compression method to 65535 in both headers for this member only.
+    raw[local + 8 : local + 10] = raw[central + 10 : central + 12] = b"\xff\xff"
+    path.write_bytes(raw)
+    with zipfile.ZipFile(path) as archive, pytest.raises(NotImplementedError):
+        archive.read(member)
+    restored = CSSCode.from_npz(path)
+    assert restored.algebra is None
+    assert restored.fingerprint() == code.fingerprint()
+    assert "Skipping meta_alg_perms" in caplog.text
+
+
 def test_legacy_css_pickle(tmp_path):
     code = CSSCode(*interleaved().matrices())
     del code.__dict__["_algebra"]
