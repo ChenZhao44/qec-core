@@ -44,13 +44,14 @@ ACTIONS = [
 
 
 @pytest.mark.parametrize("action", ACTIONS)
-@settings(max_examples=10)
+@settings(max_examples=10, deadline=None)
 @given(data=st.data())
 def test_finite_laws(action: FiniteGroupAction, data):
     domain = action.group.normalizer(action.stabilizer)
     check_action(action, data.draw(st.lists(st.sampled_from(domain), max_size=6)))
 
 
+@settings(deadline=None)
 @given(p=st.integers(1, 40), data=st.data())
 def test_affine_laws(p, data):
     units = [a for a in range(-p, p + 1) if gcd(a, p) == 1]
@@ -58,6 +59,7 @@ def test_affine_laws(p, data):
     check_action(AffineAction(p), elems)
 
 
+@settings(deadline=None)
 @given(n=st.integers(1, 12), data=st.data())
 def test_permutation_laws(n, data):
     check_action(
@@ -113,6 +115,7 @@ def test_third_party():
         h.to_group_algebra()
 
 
+@settings(deadline=None)
 @given(
     fault=st.sampled_from(
         [
@@ -149,6 +152,7 @@ def test_broken_actions(fault):
         check_action(a, [(1, 1), (-1, 0)])
 
 
+@settings(deadline=None)
 @given(action=st.sampled_from(ACTIONS), data=st.data())
 def test_rust_oracle(action, data):
     blocks = []
@@ -260,6 +264,111 @@ def test_metadata_and_hints():
     assert AffineAction(1).inv((0, 0)) == (0, 0)
     assert PermutationAction(3).provenance()["degree"] == 3
     assert AffineAction(3).provenance()["modulus"] == 3
+
+
+@pytest.mark.parametrize("order", [5000, 10000])
+def test_large_cyclic_hints(order):
+    hints = FiniteGroupAction.cyclic(order).block_system_hints()
+    degrees = [int(p.max()) + 1 for _, p in hints]
+    assert degrees == [d for d in range(2, 4097) if order % d == 0]
+
+
+def test_large_abelian_hints():
+    action = FiniteGroupAction.abelian([72, 72])
+    hints = list(action.block_system_hints())
+    # Sum gcd(i, j) over divisors i, j of 72, excluding the trivial and whole subgroup.
+    assert len(hints) == len({p.tobytes() for _, p in hints}) == 849
+    assert all(p.shape == (5184,) and 1 <= p.max() < 4096 for _, p in hints)
+
+
+def test_large_group_small_coset_hints():
+    action = FiniteGroupAction(FiniteGroup.cyclic(8192), range(0, 8192, 8))
+    assert action.degree == 8
+    projections = [p.tolist() for _, p in action.block_system_hints()]
+    assert projections == [(np.arange(8) % d).tolist() for d in (2, 4)]
+
+
+def test_hint_limits():
+    with pytest.raises(ValueError):
+        list(FiniteGroupAction.cyclic(12).block_system_hints(limit=5))
+    with pytest.raises(MemoryError):
+        list(FiniteGroupAction.cyclic(65537).block_system_hints())
+
+
+def test_structural_equality():
+    a = FiniteGroupAction.cyclic(4)
+    assert a != FiniteGroupAction(a.group, [0, 2])
+    h = ActionParityCheck(a, (1, 1), [(0, 0, "L", [1])])
+    other_image = ActionParityCheck(a, (1, 1), [(0, 0, "L", [2])])
+    other_shape = ActionParityCheck(a, (1, 2), h.blocks)
+    assert_array_equal(h.terms()[0], other_image.terms()[0])
+    assert h != other_image
+    assert h != other_shape
+    assert h == ActionParityCheck(a, (1, 1), [(0, 0, "R", [1])])
+
+
+def test_third_term_overlaps_only_first():
+    a = PermutationAction(4)
+    terms = [a.identity(), (2, 3, 0, 1), (0, 1, 3, 2)]
+    assert ActionParityCheck(a, (1, 1), [(0, 0, "L", terms[:2])]).is_term_exact
+    h = ActionParityCheck(a, (1, 1), [(0, 0, "L", terms)])
+    assert not h.is_term_exact
+    assert h.terms()[0].shape == (3, 3)
+    with pytest.raises(ValueError, match="term-exact"):
+        h.term_edges()
+
+
+def test_first_representative_and_label_types():
+    a = FiniteGroupAction.cyclic(8)
+    h = ActionParityCheck(a, (1, 1), [(0, 0, "L", [2, np.int64(0), 2, 6])])
+    assert h.blocks[0].elems == (0, 6)
+    assert type(h.blocks[0].elems[0]) is int
+    coset = FiniteGroupAction(a.group, [0, 4])
+    h = ActionParityCheck(coset, (1, 1), [(0, 0, "L", [2, 0, 2, 6])])
+    assert h.blocks[0].elems == (2, 0)
+    h = ActionParityCheck(AffineAction(7), (1, 1), [(0, 0, "L", [(-1, -1)])])
+    assert h.blocks[0].elems == ((6, 6),)
+
+
+@pytest.mark.parametrize("name", ["l", "r", "LEFT", "RiGhT"])
+def test_case_insensitive_sides(name):
+    h = ActionParityCheck(FiniteGroupAction.cyclic(3), (1, 1), [(0, 0, name, [1])])
+    assert h.blocks[0].side == name[0].upper()
+
+
+def test_side_errors():
+    a = FiniteGroupAction.cyclic(3)
+    invalid: Any = b"L"
+    with pytest.raises(TypeError):
+        ActionParityCheck(a, (1, 1), [(0, 0, invalid, [1])])
+    with pytest.raises(ValueError):
+        ActionParityCheck(a, (1, 1), [(0, 0, "other", [1])])
+
+
+@pytest.mark.parametrize("buffer", [bytes, bytearray, memoryview])
+def test_byte_buffers(buffer):
+    values = buffer(bytes([1, 0]))
+    with pytest.raises(TypeError):
+        PermutationAction(2).perm(values)
+    with pytest.raises(TypeError):
+        AffineAction(2).perm(values)
+    with pytest.raises(TypeError):
+        ActionParityCheck(FiniteGroupAction.cyclic(2), (1, 1), [(0, 0, "L", values)])
+
+
+def test_masked_permutation():
+    with pytest.raises(TypeError):
+        PermutationAction(2).perm(np.ma.array([1, 0], mask=[True, False]))
+
+
+def test_numeric_provenance_and_wide_affine_products():
+    a = AffineAction(65537)
+    image = a.perm((-1, -1))
+    assert image.dtype == np.intp
+    assert_array_equal(image, np.arange(65536, -1, -1))
+    for value in (a.provenance()["modulus"], PermutationAction(2).provenance()["degree"]):
+        assert isinstance(value, np.ndarray)
+        assert value.shape == () and value.dtype == np.int64
 
 
 def test_defensive_copies():

@@ -14,6 +14,17 @@ from numpy.typing import NDArray
 from . import _core
 from .graph import FiniteGroup, GroupAlgebraParityCheck, SparseParityCheck
 
+__all__ = [
+    "ActionBlock",
+    "ActionParityCheck",
+    "AffineAction",
+    "FiniteGroupAction",
+    "GroupAction",
+    "Perm",
+    "PermutationAction",
+    "check_action",
+]
+
 Perm = NDArray[np.intp]
 E = TypeVar("E")
 Side = Literal["L", "R"]
@@ -52,6 +63,8 @@ def _positive(x: Any, name: str) -> int:
 
 
 def _perm(values: Any, degree: int) -> Perm:
+    if isinstance(values, (bytes, bytearray, memoryview, np.ma.MaskedArray)):
+        raise TypeError("permutation cannot be a byte buffer or masked array")
     # Avoid silently promoting a mixed list of bools and ints to integer dtype.
     if not isinstance(values, np.ndarray):
         if not isinstance(values, Sequence) or any(
@@ -176,9 +189,18 @@ class FiniteGroupAction:
         """Right multiplication, defined only on the stabilizer's normalizer."""
         return self._image("R", a)
 
-    def block_system_hints(self) -> Iterator[tuple[str, Perm]]:
+    def block_system_hints(self, limit: int = 1024) -> Iterator[tuple[str, Perm]]:
+        """Yield distinct nontrivial projections in ascending degree order.
+
+        Rust's normal_subgroups(limit=limit) raises ValueError if more than
+        limit subgroups exist and MemoryError for group orders above 65536.
+        Skip the identity subgroup and quotients G/N of order above 4096
+        (Rust's MAX_TABLE_ORDER), even if the coset action has smaller degree.
+        """
         hints = {}
-        for normal in self.group.normal_subgroups():
+        for normal in self.group.normal_subgroups(limit=limit):
+            if len(normal) == 1 or self.group.order // len(normal) > 4096:
+                continue
             q, proj = self._space.quotient(normal)
             if 1 < q.degree < self.degree:
                 p = np.asarray(proj, dtype=np.intp)
@@ -227,6 +249,8 @@ class AffineAction:
         return 1 % self.modulus, 0
 
     def _pair(self, elem: Pair) -> Pair:
+        if isinstance(elem, (bytes, bytearray, memoryview)):
+            raise TypeError("affine pair cannot be a byte buffer")
         a, b = elem
         a, b = _integer(a, "multiplier"), _integer(b, "offset")
         if gcd(a, self.modulus) != 1:
@@ -245,7 +269,8 @@ class AffineAction:
 
     def perm(self, a: Pair) -> Perm:
         m, t = self._pair(a)
-        return (m * np.arange(self.modulus, dtype=np.intp) + t) % self.modulus
+        image = (m * np.arange(self.modulus, dtype=np.int64) + t) % self.modulus
+        return image.astype(np.intp, copy=False)
 
     def block_system_hints(self) -> Iterator[tuple[str, Perm]]:
         p = self.modulus
@@ -253,8 +278,8 @@ class AffineAction:
         for d in sorted(divisors):
             yield f"divisor d={d}", np.arange(p, dtype=np.intp) % d
 
-    def provenance(self) -> dict[str, Any]:
-        return {"kind": np.asarray("affine"), "modulus": np.int64(self.modulus)}
+    def provenance(self) -> dict[str, np.ndarray]:
+        return {"kind": np.asarray("affine"), "modulus": np.asarray(self.modulus, dtype=np.int64)}
 
 
 Images = tuple[int, ...]
@@ -281,8 +306,11 @@ class PermutationAction:
     def perm(self, a: Sequence[int] | Perm) -> Perm:
         return _perm(a, self.degree)
 
-    def provenance(self) -> dict[str, Any]:
-        return {"kind": np.asarray("permutation"), "degree": np.int64(self.degree)}
+    def provenance(self) -> dict[str, np.ndarray]:
+        return {
+            "kind": np.asarray("permutation"),
+            "degree": np.asarray(self.degree, dtype=np.int64),
+        }
 
 
 class ActionBlock(NamedTuple):
@@ -305,10 +333,12 @@ def _normalize(
         if not (0 <= row < shape[0] and 0 <= col < shape[1]):
             raise ValueError(f"block {(row, col)} outside block shape {shape}")
         side: Side
-        if name in ("L", "left"):
+        if not isinstance(name, str):
+            raise TypeError("block side must be a string")
+        if name.lower() in ("l", "left"):
             side = "L"
             image = action.perm
-        elif name in ("R", "right"):
+        elif name.lower() in ("r", "right"):
             side = "R"
             image = getattr(action, "right_perm", None)
             if not callable(image):
@@ -316,6 +346,8 @@ def _normalize(
         else:
             raise ValueError(f"invalid block side {name!r}")
 
+        if isinstance(elems, (bytes, bytearray, memoryview)):
+            raise TypeError("block elements cannot be a byte buffer")
         entry = {}
         odd: set[bytes] = set()
         for elem in elems:
@@ -375,13 +407,14 @@ class ActionParityCheck:
         exact = True
         for block, images in _normalize(action, shape, degree, blocks):
             normalized.append(block)
-            seen: set[Pair] = set()
-            for count, p in enumerate(images, 1):
+            for p in images:
                 pid = ids.setdefault(p.tobytes(), len(ids))
                 terms.append((block.row, block.col, pid))
-                if exact and len(images) > 1:
-                    seen.update(enumerate(p.tolist()))
-                    exact = len(seen) == count * degree
+            if exact:
+                for i, p in enumerate(images):
+                    if any(np.any(p == q) for q in images[i + 1 :]):
+                        exact = False
+                        break
         table = np.asarray(terms, dtype=np.int64).reshape(-1, 3)
         table.flags.writeable = False
         perms = np.frombuffer(b"".join(ids), dtype=np.intp).reshape(-1, degree)
@@ -472,6 +505,10 @@ class ActionParityCheck:
         )
 
     def __eq__(self, other: object) -> bool:
+        """Compare block shape and lowered terms in block and term order.
+
+        Action classes and side labels are ignored once their images agree.
+        """
         return (
             isinstance(other, ActionParityCheck)
             and self.block_shape == other.block_shape
